@@ -121,7 +121,6 @@ var torrentFileFetcher = func() *http.Client {
 
 type FetchTorrentFileOptions struct {
 	Context   context.Context
-	Unshared  bool // caller owns a strict deadline; do not wait on another fetch
 	Name      string
 	SkipCache bool
 	CacheKeys []string
@@ -204,7 +203,7 @@ func FetchTorrentFile(link string, opts *FetchTorrentFileOptions) (string, *mult
 		ctx = context.Background()
 	}
 
-	fetch := func() (ret any, err error) {
+	result, err, _ := torrentFileFetchSG.Do(singleflightKey, func() (ret any, err error) {
 		defer func() {
 			if err == nil {
 				return
@@ -294,14 +293,7 @@ func FetchTorrentFile(link string, opts *FetchTorrentFileOptions) (string, *mult
 			}
 		}
 		return file, nil
-	}
-	var result any
-	var err error
-	if opts.Unshared {
-		result, err = fetch()
-	} else {
-		result, err, _ = torrentFileFetchSG.Do(singleflightKey, fetch)
-	}
+	})
 
 	if err != nil {
 		if log != nil {

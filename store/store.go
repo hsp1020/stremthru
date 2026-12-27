@@ -240,7 +240,6 @@ type AddMagnetData struct {
 
 type AddMagnetParams struct {
 	Ctx
-	StoreAPI        bool `json:"-"` // Direct Store API request; providers may honor its bounded lifecycle.
 	Magnet          string
 	Torrent         *multipart.FileHeader
 	ClientIP        string
@@ -310,9 +309,8 @@ type ListMagnetsData struct {
 
 type ListMagnetsParams struct {
 	Ctx
-	StoreAPI bool `json:"-"`
-	Limit    int  // min 1, max 500, default 100
-	Offset   int  // default 0
+	Limit    int // min 1, max 500, default 100
+	Offset   int // default 0
 	ClientIP string
 }
 

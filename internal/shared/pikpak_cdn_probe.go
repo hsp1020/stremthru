@@ -18,7 +18,6 @@ const pikPakProbeBytes int64 = 32768
 
 type pikPakProbeResult struct {
 	outcome                          string
-	storageClass, coldDescription    string
 	status                           int
 	requestedStart, requestedEnd     int64
 	contentLength                    int64
@@ -122,7 +121,6 @@ func readPikPakCDNRange(ctx context.Context, client *http.Client, link string, r
 	}
 	defer resp.Body.Close()
 	result.status = resp.StatusCode
-	result.storageClass, result.coldDescription = coldHeaderValues(resp.Header)
 	result.contentLength = resp.ContentLength
 	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
 		result.outcome = "http_status"

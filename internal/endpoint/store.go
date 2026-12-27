@@ -213,6 +213,7 @@ func handleStoreMagnetsList(w http.ResponseWriter, r *http.Request) {
 
 func addMagnet(ctx *storecontext.Context, magnet string, torrent *multipart.FileHeader) (*store.AddMagnetData, error) {
 	params := &store.AddMagnetParams{}
+	ctx.BindPlaybackTiming(&params.Ctx)
 	params.APIKey = ctx.StoreAuthToken
 	params.Magnet = magnet
 	if ctx.ClientIP != "" {
@@ -238,6 +239,8 @@ func handleStoreMagnetAdd(w http.ResponseWriter, r *http.Request) {
 
 	log := server.GetReqCtx(r).Log
 
+	ctx := storecontext.Get(r)
+	defer shared.BeginPikPakPlayback(r, ctx, "api_add_magnet")()
 	var data *store.AddMagnetData
 	var err error
 	contentType := r.Header.Get("Content-Type")
@@ -304,6 +307,7 @@ func handleStoreMagnetAdd(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err == nil && data != nil {
+		ctx.PlaybackTiming.SetOutcome("magnet_" + string(data.Status))
 		data.Hash = strings.ToLower(data.Hash)
 		if data.Files == nil {
 			data.Files = []store.MagnetFile{}
@@ -328,6 +332,7 @@ func handleStoreMagnets(w http.ResponseWriter, r *http.Request) {
 
 func getMagnet(ctx *storecontext.Context, magnetId string) (*store.GetMagnetData, error) {
 	params := &store.GetMagnetParams{}
+	ctx.BindPlaybackTiming(&params.Ctx)
 	params.APIKey = ctx.StoreAuthToken
 	params.Id = magnetId
 	if ctx.ClientIP != "" {
@@ -353,8 +358,10 @@ func handleStoreMagnetGet(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := storecontext.Get(r)
+	defer shared.BeginPikPakPlayback(r, ctx, "api_get_magnet")()
 	data, err := getMagnet(ctx, magnetId)
 	if err == nil && data != nil {
+		ctx.PlaybackTiming.SetOutcome("magnet_" + string(data.Status))
 		data.Hash = strings.ToLower(data.Hash)
 	}
 	SendResponse(w, r, 200, data, err)
@@ -416,8 +423,10 @@ func handleStoreLinkGenerate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := storecontext.Get(r)
+	defer shared.BeginPikPakPlayback(r, ctx, "api_generate_link")()
 	link, err := shared.GenerateStremThruLink(r, ctx, payload.Link, "")
 	if err == nil && link != nil {
+		ctx.PlaybackTiming.SetOutcome("link_ready")
 		go torz.TryQueueMediaInfoProbe(ctx, payload.Link, link)
 	}
 	SendResponse(w, r, 200, link, err)

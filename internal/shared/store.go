@@ -239,6 +239,7 @@ func ProxyWrapLink(r *http.Request, ctx *storecontext.Context, link string, file
 
 func GenerateStremThruLink(r *http.Request, ctx *storecontext.Context, link string, filename string) (*store.GenerateLinkData, error) {
 	params := &store.GenerateLinkParams{}
+	ctx.BindPlaybackTiming(&params.Ctx)
 	params.APIKey = ctx.StoreAuthToken
 	params.Link = link
 	if ctx.ClientIP != "" {

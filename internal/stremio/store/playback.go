@@ -53,6 +53,7 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	defer shared.BeginPikPakPlayback(r, &ctx.Context, "store")()
 	log := ctx.Log
 
 	videoId := strings.TrimPrefix(videoIdWithLink, idPrefix)
@@ -73,6 +74,7 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 
 	stremLink := ""
 	if stremLinkCache.Get(cacheKey, &stremLink) {
+		shared.MarkPikPakRedirect(&ctx.Context, stremLink, true)
 		log.Debug("redirecting to cached stream link")
 		http.Redirect(w, r, stremLink, http.StatusFound)
 		return
@@ -175,6 +177,7 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 		}
 
 		stremLinkCache.Add(cacheKey, stLink)
+		shared.MarkPikPakRedirect(&ctx.Context, stLink, false)
 		http.Redirect(w, r, stLink, http.StatusFound)
 	} else {
 		stLink, err := shared.GenerateStremThruLink(r, &ctx.Context, url, fileName)
@@ -187,6 +190,7 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 		go torz.TryQueueMediaInfoProbe(&ctx.Context, url, stLink)
 
 		stremLinkCache.Add(cacheKey, stLink.Link)
+		shared.MarkPikPakRedirect(&ctx.Context, stLink.Link, false)
 		http.Redirect(w, r, stLink.Link, http.StatusFound)
 	}
 }

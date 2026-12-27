@@ -75,6 +75,7 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 
 	s := ud.GetStoreByCode(r.PathValue("storeCode"))
 	ctx.Store, ctx.StoreAuthToken = s.Store, s.AuthToken
+	defer shared.BeginPikPakPlayback(r, &ctx.Context, "torz")()
 	storeCode := s.Store.GetName().Code()
 
 	cacheKey := strings.Join([]string{ctx.ClientIP, string(storeCode), ctx.StoreAuthToken, sid, magnetHash, strconv.Itoa(fileIdx), fileName}, ":")
@@ -84,16 +85,18 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 
 	stremLink := ""
 	if stremLinkCache.Get(cacheKey, &stremLink) {
+		shared.MarkPikPakRedirect(&ctx.Context, stremLink, true)
 		log.Debug("redirecting to cached stream link")
 		http.Redirect(w, r, stremLink, http.StatusFound)
 		return
 	}
 
-	result, err, _ := stremGroup.Do(cacheKey, func() (any, error) {
+	result, err, wasShared := stremGroup.Do(cacheKey, func() (any, error) {
 		log.Debug("creating stream link")
 		amParams := &store.AddMagnetParams{
 			ClientIP: ctx.ClientIP,
 		}
+		ctx.BindPlaybackTiming(&amParams.Ctx)
 		amParams.APIKey = ctx.StoreAuthToken
 		if encodedLink == "" {
 			amParams.Magnet = magnetHash
@@ -282,14 +285,17 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 		}, nil
 	})
 
+	ctx.PlaybackTiming.SetSharedResult(wasShared)
 	strem := result.(*stremResult)
 
 	if strem.error_log != "" {
+		ctx.PlaybackTiming.SetOutcome("status_video")
 		log.Log(strem.error_level, strem.error_log, "error", err, "store.name", ctx.Store.GetName())
 		redirectToStaticVideo(w, r, cacheKey, strem.error_video)
 		return
 	}
 
+	shared.MarkPikPakRedirect(&ctx.Context, strem.link, false)
 	log.Debug("redirecting to stream link")
 	http.Redirect(w, r, strem.link, http.StatusFound)
 }

@@ -43,12 +43,16 @@ func WaitForMagnetStatus(ctx *Ctx, m *store.GetMagnetData, status store.MagnetSt
 	// metainfo), not in GetMagnet, so carry the incoming value across refreshes.
 	private := m.Private
 	retry := 0
+	if m.Status != status && m.Id != "" {
+		defer ctx.PlaybackTiming.Stage("downloaded_status_wait")()
+	}
 	// queued magnets can have no id yet (e.g. torbox), so there is nothing to poll.
 	for m.Id != "" && m.Status != status && retry < maxRetry {
 		gmParams := &store.GetMagnetParams{
 			Id:       m.Id,
 			ClientIP: ctx.ClientIP,
 		}
+		ctx.BindPlaybackTiming(&gmParams.Ctx)
 		gmParams.APIKey = ctx.StoreAuthToken
 		magnet, err := ctx.Store.GetMagnet(gmParams)
 		if err != nil {

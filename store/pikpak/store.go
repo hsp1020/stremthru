@@ -239,8 +239,11 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 		return nil, err
 	}
 	ctx := Ctx{Ctx: params.Ctx}
+	timing := store.PlaybackTimingFromContext(ctx.GetContext())
 
+	lookupDone := timing.Stage("drive_lookup")
 	file, err := s.getFileByMagnetHash(ctx, magnet.Hash)
+	lookupDone()
 	if err != nil {
 		return nil, err
 	}
@@ -260,6 +263,7 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 		mRes, err := s.GetMagnet(&store.GetMagnetParams{Ctx: ctx.Ctx, Id: file.Id})
 		if err == nil && mRes.Hash == magnet.Hash && mRes.Status == store.MagnetStatusDownloaded {
 			data.Name, data.Status, data.Files, data.AddedAt, data.Size = mRes.Name, mRes.Status, mRes.Files, mRes.AddedAt, mRes.Size
+			timing.SetSource("drive_existing")
 			return data, nil
 		}
 		if err != nil {
@@ -271,7 +275,9 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 		s.invalidateFile(ctx, magnet.Hash, file.Id)
 		// Recheck the live listing before registering a replacement.
 		var lookupErr error
+		lookupDone = timing.Stage("drive_lookup")
 		file, lookupErr = s.getFileByMagnetHash(ctx, magnet.Hash)
+		lookupDone()
 		if lookupErr != nil {
 			return nil, lookupErr
 		}
@@ -282,12 +288,15 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 			}
 			if mRes.Hash == magnet.Hash {
 				data.Id, data.Name, data.Status, data.Files, data.AddedAt, data.Size = file.Id, mRes.Name, mRes.Status, mRes.Files, mRes.AddedAt, mRes.Size
+				timing.SetSource("drive_existing")
 				return data, nil
 			}
 			return nil, errors.New("PikPak file hash mismatch")
 		}
 	}
 
+	timing.SetSource("new_save")
+	saveDone := timing.Stage("save_request")
 	start := time.Now()
 	res, err := s.client.AddFile(&AddFileParams{
 		Ctx: ctx,
@@ -296,6 +305,7 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 		},
 	})
 	stats.Record(s.Name, "add_torz", time.Since(start), err != nil)
+	saveDone()
 	if err != nil {
 		return nil, err
 	}
@@ -305,7 +315,10 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 
 	data.Id = res.Data.Task.FileId
 	initial := Task{Id: res.Data.Task.Id, FileId: data.Id, Phase: res.Data.Task.Phase}
-	if task, err := s.waitForTaskComplete(ctx, initial); task != nil {
+	waitDone := timing.Stage("task_wait")
+	task, err := s.waitForTaskComplete(ctx, initial)
+	waitDone()
+	if task != nil {
 		if task.FileId != "" {
 			data.Id = task.FileId
 		}
@@ -383,6 +396,7 @@ func (s *StoreClient) GenerateLink(params *store.GenerateLinkParams) (*store.Gen
 		return nil, error
 	}
 	ctx := Ctx{Ctx: params.Ctx}
+	defer store.PlaybackTimingFromContext(ctx.GetContext()).Stage("link_generation")()
 	start := time.Now()
 	res, err := s.client.GetFile(&GetFileParams{
 		Ctx:    ctx,
@@ -444,6 +458,7 @@ func (c *StoreClient) listFilesFlat(ctx Ctx, folderId string, result []store.Mag
 
 func (s *StoreClient) GetMagnet(params *store.GetMagnetParams) (*store.GetMagnetData, error) {
 	ctx := Ctx{Ctx: params.Ctx}
+	defer store.PlaybackTimingFromContext(ctx.GetContext()).Stage("file_metadata")()
 	start := time.Now()
 	res, err := s.client.GetFile(&GetFileParams{
 		Ctx:    ctx,

@@ -15,7 +15,8 @@ type Context struct {
 	IsProxyAuthorized bool
 	ProxyAuthUser     string
 	ProxyAuthPassword string
-	ClientIP          string // optional
+	ClientIP          string                // optional
+	PlaybackTiming    *store.PlaybackTiming // PikPak diagnostics only
 }
 
 func Set(r *http.Request) *http.Request {
@@ -25,4 +26,12 @@ func Set(r *http.Request) *http.Request {
 
 func Get(r *http.Request) *Context {
 	return r.Context().Value(contextKey{}).(*Context)
+}
+
+// BindPlaybackTiming adds only diagnostic context values, preserving the
+// operation's existing cancellation and deadline behavior.
+func (ctx *Context) BindPlaybackTiming(params *store.Ctx) {
+	if ctx.PlaybackTiming != nil {
+		params.Context = store.WithPlaybackTiming(params.GetContext(), ctx.PlaybackTiming)
+	}
 }

@@ -114,6 +114,8 @@ func TestPikPakFolderPagesAndPlayback(t *testing.T) {
 	if err != nil || len(list.Items) != 501 {
 		t.Fatalf("full listing: %v, %v", list, err)
 	}
+	timing := store.NewPlaybackTiming()
+	ctx.Ctx.Context = store.WithPlaybackTiming(ctx.GetContext(), timing)
 	add, err := s.AddMagnet(&store.AddMagnetParams{Ctx: ctx.Ctx, Magnet: "magnet:?xt=urn:btih:" + hash})
 	if err != nil || add.Status != store.MagnetStatusDownloaded || len(add.Files) != 102 {
 		t.Fatalf("add cached pack: %v, %v", add, err)
@@ -123,6 +125,27 @@ func TestPikPakFolderPagesAndPlayback(t *testing.T) {
 	}
 	if counts["my-pack/"] != 1 || counts["my-pack/pack-next"] != 1 || counts["detail"] != 1 {
 		t.Fatalf("unexpected repeated listing: %v", counts)
+	}
+
+	fields := map[string]any{}
+	listFields := timing.Fields()
+	for i := 0; i < len(listFields); i += 2 {
+		fields[listFields[i].(string)] = listFields[i+1]
+	}
+	if fields["source"] != "drive_existing" {
+		t.Fatalf("unexpected source %v", fields)
+	}
+	if _, ok := fields["drive_lookup_ms"]; !ok {
+		t.Fatalf("missing drive_lookup: %v", fields)
+	}
+	if _, ok := fields["file_metadata_ms"]; !ok {
+		t.Fatalf("missing file_metadata: %v", fields)
+	}
+	if _, ok := fields["save_request_ms"]; ok {
+		t.Fatalf("unexpected save_request: %v", fields)
+	}
+	if _, ok := fields["task_wait_ms"]; ok {
+		t.Fatalf("unexpected task_wait: %v", fields)
 	}
 }
 
@@ -160,12 +183,35 @@ func TestNewCompleteTaskAvoidsTaskListing(t *testing.T) {
 			return nil, nil
 		}
 	})}})
+	timing := store.NewPlaybackTiming()
+	ctx.Ctx.Context = store.WithPlaybackTiming(ctx.GetContext(), timing)
 	add, err := s.AddMagnet(&store.AddMagnetParams{Ctx: ctx.Ctx, Magnet: "magnet:?xt=urn:btih:" + hash})
 	if err != nil || add.Status != store.MagnetStatusDownloaded || len(add.Files) != 1 {
 		t.Fatalf("completed add: %v, %v", add, err)
 	}
 	if counts["POST /drive/v1/files"] != 1 || counts["GET /drive/v1/files/complete"] != 1 {
 		t.Fatalf("unexpected repeated requests: %v", counts)
+	}
+
+	fields := map[string]any{}
+	listFields := timing.Fields()
+	for i := 0; i < len(listFields); i += 2 {
+		fields[listFields[i].(string)] = listFields[i+1]
+	}
+	if fields["source"] != "new_save" {
+		t.Fatalf("unexpected source %v", fields)
+	}
+	if _, ok := fields["drive_lookup_ms"]; !ok {
+		t.Fatalf("missing drive_lookup: %v", fields)
+	}
+	if _, ok := fields["save_request_ms"]; !ok {
+		t.Fatalf("missing save_request: %v", fields)
+	}
+	if _, ok := fields["task_wait_ms"]; !ok {
+		t.Fatalf("missing task_wait: %v", fields)
+	}
+	if _, ok := fields["file_metadata_ms"]; !ok {
+		t.Fatalf("missing file_metadata: %v", fields)
 	}
 }
 
@@ -190,4 +236,38 @@ func TestFastTaskPoll(t *testing.T) {
 		t.Fatalf("expected quick first poll, elapsed %s", elapsed)
 	}
 	t.Logf("first poll completed in %s", elapsed)
+}
+
+func TestPikPakGeneratedLinkTiming(t *testing.T) {
+	ctx := Ctx{Ctx: store.Ctx{APIKey: "link-timing:test"}}
+	mockAuth(t, ctx)
+	trace := store.NewPlaybackTiming()
+	ctx.Ctx.Context = store.WithPlaybackTiming(ctx.GetContext(), trace)
+	privateURL := "https://cdn.example.invalid/video?private_token=redacted"
+	calls := 0
+	s := NewStoreClient(&StoreClientConfig{HTTPClient: &http.Client{Transport: mockTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.URL.Path != "/drive/v1/files/test-file" {
+			t.Fatalf("unexpected request: %s", r.URL.Path)
+		}
+		f := mockFile("test-file", "private.mkv", FileKindFile, "")
+		var m FileMedia
+		m.Link.URL = privateURL
+		f.Medias = []FileMedia{m}
+		return fileResponse(r, f)
+	})}})
+	link, err := s.GenerateLink(&store.GenerateLinkParams{Ctx: ctx.Ctx, Link: LockedFileLink("").create("test-file", "test-file")})
+	if err != nil || link.Link != privateURL || calls != 1 {
+		t.Fatalf("link behavior changed: %v, %v, calls=%d", link, err, calls)
+	}
+	fields := trace.Fields()
+	found := false
+	for i := 0; i < len(fields); i += 2 {
+		if fields[i] == "link_generation_ms" {
+			found = true
+		}
+	}
+	if !found || strings.Contains(fmt.Sprint(fields), privateURL) || strings.Contains(fmt.Sprint(fields), "private.mkv") {
+		t.Fatalf("link timing missing or sensitive data logged: %v", fields)
+	}
 }

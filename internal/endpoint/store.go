@@ -1,6 +1,7 @@
 package endpoint
 
 import (
+	"errors"
 	"mime/multipart"
 	"net/http"
 	"strconv"
@@ -425,6 +426,17 @@ func handleStoreLinkGenerate(w http.ResponseWriter, r *http.Request) {
 	ctx := storecontext.Get(r)
 	defer shared.BeginPikPakPlayback(r, ctx, "api_generate_link")()
 	link, err := shared.GenerateStremThruLink(r, ctx, payload.Link, "")
+	if ctx.Store.GetName() == store.StoreNamePikPak && errors.Is(err, shared.ErrPikPakMediaNotReady) {
+		// Store API clients (including AIOStreams) map TIMEOUT to the
+		// downloading notice. Do not convert unrelated failures or retry here.
+		err = &server.LegacyError{
+			Type:       server.LegacyErrorTypeStore,
+			Code:       "TIMEOUT",
+			Msg:        shared.ErrPikPakMediaNotReady.Error(),
+			StatusCode: http.StatusRequestTimeout,
+			StoreName:  string(store.StoreNamePikPak),
+		}
+	}
 	if err == nil && link != nil {
 		ctx.PlaybackTiming.SetOutcome("link_ready")
 		go torz.TryQueueMediaInfoProbe(ctx, payload.Link, link)

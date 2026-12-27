@@ -97,7 +97,7 @@ func (t *PlaybackTiming) Fields() []any {
 		"source", t.source, "outcome", t.outcome,
 		"link_cache_hit", t.cacheHit, "shared_result", t.sharedResult,
 	}
-	for _, name := range []string{"drive_lookup", "save_request", "task_wait", "file_metadata", "downloaded_status_wait", "link_generation"} {
+	for _, name := range []string{"drive_lookup", "save_request", "task_wait", "file_metadata", "downloaded_status_wait", "link_generation", "cdn_readiness"} {
 		if n := t.calls[name]; n != 0 {
 			fields = append(fields, name+"_ms", float64(t.stages[name].Microseconds())/1000)
 			if n > 1 {

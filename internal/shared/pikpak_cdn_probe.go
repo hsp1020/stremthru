@@ -2,7 +2,6 @@ package shared
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -10,12 +9,11 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
-// Diagnostic only: at most two 32 KiB samples (requested position and end).
-// Never change the redirect, block playback, or log the signed URL/body.
+// The readiness check uses only two small samples at most per attempt.
+// Never log the signed URL/body.
 const pikPakProbeBytes int64 = 32768
 
 type pikPakProbeResult struct {
@@ -173,121 +171,4 @@ func readPikPakCDNRange(ctx context.Context, client *http.Client, link string, r
 	}
 	result.outcome = "ok"
 	return
-}
-
-// One outstanding pair per signed link, at most four process-wide. No queue;
-// overload never blocks playback. Fresh failures can be sampled again soon.
-type pikPakProbeOrigin struct {
-	source string
-	until  time.Time
-}
-
-type pikPakProbeLimiter struct {
-	origins map[[32]byte]pikPakProbeOrigin
-	mu      sync.Mutex
-	until   map[[32]byte]time.Time
-	slots   chan struct{}
-}
-
-var pikPakProbeGate = pikPakProbeLimiter{until: make(map[[32]byte]time.Time), slots: make(chan struct{}, 4)}
-
-func (g *pikPakProbeLimiter) reserve(key [32]byte, now time.Time) bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if t, ok := g.until[key]; ok && now.Before(t) {
-		return false
-	}
-	if len(g.until) >= 4096 {
-		for k, t := range g.until {
-			if !now.Before(t) {
-				delete(g.until, k)
-			}
-		}
-		if len(g.until) >= 4096 {
-			return false
-		}
-	}
-	select {
-	case g.slots <- struct{}{}:
-	default:
-		return false
-	}
-	g.until[key] = now.Add(10 * time.Second)
-	return true
-}
-
-func (g *pikPakProbeLimiter) done(key [32]byte, result string, now time.Time) {
-	g.mu.Lock()
-	cooldown := 10 * time.Second
-	if result == "ok" || result == "unsupported_host" {
-		cooldown = 15 * time.Minute
-	}
-	g.until[key] = now.Add(cooldown)
-	g.mu.Unlock()
-	<-g.slots
-}
-
-// Preserve only the classification of the link's issuance, not account data or URL.
-// Cached links predating this process honestly remain unknown.
-func (g *pikPakProbeLimiter) origin(key [32]byte, source string, now time.Time) string {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if origin, ok := g.origins[key]; ok && now.Before(origin.until) {
-		if source == "unknown" || source == "" {
-			return origin.source
-		}
-	}
-	if source != "new_save" && source != "drive_existing" {
-		return "unknown"
-	}
-	if g.origins == nil {
-		g.origins = make(map[[32]byte]pikPakProbeOrigin)
-	}
-	if len(g.origins) >= 4096 {
-		for k, v := range g.origins {
-			if !now.Before(v.until) {
-				delete(g.origins, k)
-			}
-		}
-	}
-	if len(g.origins) < 4096 {
-		g.origins[key] = pikPakProbeOrigin{source: source, until: now.Add(3 * time.Hour)}
-	}
-	return source
-}
-
-func schedulePikPakCDNProbe(link, clientRange, source string, report func(string, string, pikPakProbeResult)) {
-	u, err := url.Parse(link)
-	key := sha256.Sum256([]byte(link))
-	now := time.Now()
-	origin := pikPakProbeGate.origin(key, source, now)
-	if !pikPakProbeGate.reserve(key, now) {
-		return
-	}
-	if err != nil || !validPikPakProbeURL(u) {
-		pikPakProbeGate.done(key, "unsupported_host", time.Now())
-		report("skipped", origin, pikPakProbeResult{outcome: "unsupported_host", contentLength: -1, rangeStart: -1, rangeEnd: -1, rangeTotal: -1, headerMS: -1, firstByteMS: -1})
-		return
-	}
-	go func() {
-		outcome := "probe_aborted"
-		defer func() { pikPakProbeGate.done(key, outcome, time.Now()) }()
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-		defer cancel()
-		first := pikPakRequestedStart(clientRange)
-		result := readPikPakCDNRange(ctx, pikPakProbeHTTP, link, first, first+pikPakProbeBytes-1)
-		outcome = result.outcome
-		report("requested", origin, result)
-		if result.outcome != "ok" || result.rangeTotal <= pikPakProbeBytes || ctx.Err() != nil {
-			return
-		}
-		tail := max(0, result.rangeTotal-pikPakProbeBytes)
-		end := result.rangeTotal - 1
-		if tail == first {
-			return
-		}
-		result = readPikPakCDNRange(ctx, pikPakProbeHTTP, link, tail, end)
-		outcome = result.outcome
-		report("tail", origin, result)
-	}()
 }

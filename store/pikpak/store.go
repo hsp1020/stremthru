@@ -45,6 +45,7 @@ type StoreClient struct {
 	fileIDByHash     cache.Cache[string]
 	hashByFileID     cache.Cache[string]
 	availability     *resourceAvailability
+	freshSaves       cache.Cache[bool]
 }
 
 func NewStoreClient(config *StoreClientConfig) *StoreClient {
@@ -70,6 +71,7 @@ func NewStoreClient(config *StoreClientConfig) *StoreClient {
 	c.fileIDByHash = cache.NewLRUCache[string](&cache.CacheConfig{Name: "store:pikpak:fileIDByHash", Lifetime: 5 * time.Minute, MaxSize: 32768})
 	c.hashByFileID = cache.NewLRUCache[string](&cache.CacheConfig{Name: "store:pikpak:hashByFileID", Lifetime: 5 * time.Minute, MaxSize: 32768})
 	c.availability = newResourceAvailability()
+	c.freshSaves = cache.NewLRUCache[bool](&cache.CacheConfig{Name: "store:pikpak:freshSaves", Lifetime: 10 * time.Minute, MaxSize: 32768})
 
 	return c
 }
@@ -263,6 +265,7 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 		mRes, err := s.GetMagnet(&store.GetMagnetParams{Ctx: ctx.Ctx, Id: file.Id})
 		if err == nil && mRes.Hash == magnet.Hash && mRes.Status == store.MagnetStatusDownloaded {
 			data.Name, data.Status, data.Files, data.AddedAt, data.Size = mRes.Name, mRes.Status, mRes.Files, mRes.AddedAt, mRes.Size
+			s.rememberFreshRoot(ctx, magnet.Hash, data.Id)
 			timing.SetSource("drive_existing")
 			return data, nil
 		}
@@ -288,6 +291,7 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 			}
 			if mRes.Hash == magnet.Hash {
 				data.Id, data.Name, data.Status, data.Files, data.AddedAt, data.Size = file.Id, mRes.Name, mRes.Status, mRes.Files, mRes.AddedAt, mRes.Size
+				s.rememberFreshRoot(ctx, magnet.Hash, data.Id)
 				timing.SetSource("drive_existing")
 				return data, nil
 			}
@@ -313,7 +317,9 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 	s.listMagnetsCache.Remove(s.getCacheKey(ctx, ""))
 	s.listFilesCache.Remove(s.getCacheKey(ctx, ""))
 
+	s.freshSaves.Add(s.getCacheKey(ctx, "hash:"+magnet.Hash), true)
 	data.Id = res.Data.Task.FileId
+	s.rememberFreshRoot(ctx, magnet.Hash, data.Id)
 	initial := Task{Id: res.Data.Task.Id, FileId: data.Id, Phase: res.Data.Task.Phase}
 	waitDone := timing.Stage("task_wait")
 	task, err := s.waitForTaskComplete(ctx, initial)
@@ -321,6 +327,7 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 	if task != nil {
 		if task.FileId != "" {
 			data.Id = task.FileId
+			s.rememberFreshRoot(ctx, magnet.Hash, data.Id)
 		}
 		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
 			log.Error("error waiting for task complete", "error", err)
@@ -386,8 +393,14 @@ func (l LockedFileLink) parse() (rootFileId, fileId string, err error) {
 	return l.decodeData(encoded)
 }
 
+func (s *StoreClient) rememberFreshRoot(ctx Ctx, hash, root string) {
+	if root != "" && s.freshSaves.Has(s.getCacheKey(ctx, "hash:"+hash)) {
+		s.freshSaves.Add(s.getCacheKey(ctx, "root:"+root), true)
+	}
+}
+
 func (s *StoreClient) GenerateLink(params *store.GenerateLinkParams) (*store.GenerateLinkData, error) {
-	_, fileId, err := LockedFileLink(params.Link).parse()
+	rootId, fileId, err := LockedFileLink(params.Link).parse()
 	if err != nil {
 		error := core.NewAPIError("invalid link")
 		error.StoreName = string(s.GetName())
@@ -412,8 +425,11 @@ func (s *StoreClient) GenerateLink(params *store.GenerateLinkParams) (*store.Gen
 		err.StatusCode = http.StatusNotFound
 		return nil, err
 	}
+	created, createdErr := time.Parse(time.RFC3339, res.Data.CreatedTime)
+	recent := createdErr == nil && time.Since(created) >= 0 && time.Since(created) < 2*time.Minute
 	data := &store.GenerateLinkData{
-		Link: res.Data.Medias[0].Link.URL,
+		Link:            res.Data.Medias[0].Link.URL,
+		PikPakFreshSave: recent || (rootId != "" && s.freshSaves.Has(s.getCacheKey(ctx, "root:"+rootId))),
 	}
 	return data, nil
 }

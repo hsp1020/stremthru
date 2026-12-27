@@ -53,25 +53,6 @@ func TestPikPakCDNProbeRead(t *testing.T) {
 	}
 }
 
-func TestPikPakCDNProbeGate(t *testing.T) {
-	p := pikPakProbeLimiter{until: make(map[[32]byte]time.Time), slots: make(chan struct{}, 1)}
-	now := time.Now()
-	key := [32]byte{1}
-	other := [32]byte{2}
-	if !p.reserve(key, now) || p.reserve(key, now) || p.reserve(other, now) {
-		t.Fatal("dedup or limit failed")
-	}
-	p.done(key, "ok", now)
-	if p.reserve(key, now.Add(time.Second)) || !p.reserve(other, now) {
-		t.Fatal("success cooldown wrong")
-	}
-	p.done(other, "body_length_mismatch", now)
-	if p.reserve(other, now.Add(9*time.Second)) || !p.reserve(other, now.Add(10*time.Second)) {
-		t.Fatal("failure cooldown wrong")
-	}
-	p.done(other, "ok", now.Add(10*time.Second))
-}
-
 func TestPikPakCDNProbeURL(t *testing.T) {
 	for s, want := range map[string]bool{"https://dl-a10b-1193.mypikpak.com/download/": true, "https://dl-1.mypikpak.net/x": true, "http://dl-1.mypikpak.net/x": false, "https://mypikpak.com.evil.test/x": false, "https://evil.mypikpak.net:8080/x": false, "https://user@dl.mypikpak.com/x": false, "https://127.0.0.1/x": false} {
 		u, _ := url.Parse(s)
@@ -112,13 +93,5 @@ func TestPikPakCDNOffsetAndTimeout(t *testing.T) {
 		if got := pikPakRequestedStart(header); got != want {
 			t.Errorf("start %s: %d != %d", header, got, want)
 		}
-	}
-}
-func TestPikPakCDNProbeOrigin(t *testing.T) {
-	p := pikPakProbeLimiter{}
-	key := [32]byte{1}
-	now := time.Now()
-	if p.origin(key, "new_save", now) != "new_save" || p.origin(key, "unknown", now.Add(time.Minute)) != "new_save" || p.origin([32]byte{2}, "unknown", now) != "unknown" || p.origin(key, "unknown", now.Add(4*time.Hour)) != "unknown" {
-		t.Fatal("origin not preserved/expired correctly")
 	}
 }

@@ -1,6 +1,7 @@
 package stremio_store
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -69,11 +70,14 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 
 	cacheKey := strings.Join([]string{ctx.ClientIP, idr.getStoreCode(), ctx.StoreAuthToken, url}, ":")
 	if idr.getStoreCode() == string(store.StoreCodePikPak) && !config.StoreContentProxy.IsEnabled(string(store.StoreNamePikPak)) {
-		cacheKey += ":pikpak-direct"
+		cacheKey += ":pikpak-direct-ready-v1"
 	}
 
 	stremLink := ""
 	if stremLinkCache.Get(cacheKey, &stremLink) {
+		if ctx.Store.GetName() == store.StoreNamePikPak && strings.Contains(stremLink, "/v0/store/_/static/downloading.mp4") {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		shared.MarkPikPakRedirect(r, &ctx.Context, stremLink, true)
 		log.Debug("redirecting to cached stream link")
 		http.Redirect(w, r, stremLink, http.StatusFound)
@@ -170,6 +174,12 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 				lerr = err
 			}
 		}
+		if errors.Is(lerr, shared.ErrPikPakMediaNotReady) {
+			ctx.PlaybackTiming.SetOutcome("status_video")
+			w.Header().Set("Cache-Control", "no-store")
+			stremLinkCache.AddWithLifetime(cacheKey, store_video.Redirect(store_video.StoreVideoNameDownloading, w, r), shared.PikPakReadinessNoticeTTL)
+			return
+		}
 		if lerr != nil {
 			LogError(r, "failed to generate stremthru link", lerr)
 			store_video.Redirect("500", w, r)
@@ -181,6 +191,12 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, stLink, http.StatusFound)
 	} else {
 		stLink, err := shared.GenerateStremThruLink(r, &ctx.Context, url, fileName)
+		if errors.Is(err, shared.ErrPikPakMediaNotReady) {
+			ctx.PlaybackTiming.SetOutcome("status_video")
+			w.Header().Set("Cache-Control", "no-store")
+			stremLinkCache.AddWithLifetime(cacheKey, store_video.Redirect(store_video.StoreVideoNameDownloading, w, r), shared.PikPakReadinessNoticeTTL)
+			return
+		}
 		if err != nil {
 			LogError(r, "failed to generate stremthru link", err)
 			store_video.Redirect("500", w, r)

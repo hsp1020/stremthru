@@ -324,8 +324,9 @@ type RemoveMagnetParams struct {
 }
 
 type GenerateLinkData struct {
-	Link   string `json:"link"`
-	LinkId string `json:"-"`
+	Link            string `json:"link"`
+	LinkId          string `json:"-"`
+	PikPakFreshSave bool   `json:"-"`
 }
 
 type GenerateLinkParams struct {

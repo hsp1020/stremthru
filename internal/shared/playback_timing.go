@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/MunifTanjim/stremthru/internal/config"
 	"github.com/MunifTanjim/stremthru/internal/server"
 	storecontext "github.com/MunifTanjim/stremthru/internal/store/context"
 	"github.com/MunifTanjim/stremthru/store"
@@ -40,12 +39,5 @@ func MarkPikPakRedirect(r *http.Request, ctx *storecontext.Context, link string,
 		t.SetOutcome("invalid_redirect")
 	} else if strings.Contains(u.Path, "/v0/store/_/static/") {
 		t.SetOutcome("status_video")
-	} else if r.Method == http.MethodGet && !config.StoreContentProxy.IsEnabled(string(store.StoreNamePikPak)) {
-		source := t.Source()
-		log := server.GetReqCtx(r).Log
-		schedulePikPakCDNProbe(link, r.Header.Get("Range"), source, func(sample, origin string, result pikPakProbeResult) {
-			fields := []any{"source", source, "link_cache_hit", cacheHit, "sample", sample, "origin_source", origin, "mode", "diagnostic_only"}
-			log.Info("PikPak CDN probe", append(fields, result.fields()...)...)
-		})
 	}
 }

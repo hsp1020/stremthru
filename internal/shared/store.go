@@ -251,6 +251,12 @@ func GenerateStremThruLink(r *http.Request, ctx *storecontext.Context, link stri
 		return nil, err
 	}
 
+	if ctx.PlaybackTiming != nil && ctx.Store.GetName() == store.StoreNamePikPak && !config.StoreContentProxy.IsEnabled(string(store.StoreNamePikPak)) {
+		if err := checkPikPakPlaybackReady(r, ctx, link, data); err != nil {
+			return nil, err
+		}
+	}
+
 	data.Link, err = ProxyWrapLink(r, ctx, data.Link, filename)
 	if err != nil {
 		return nil, err

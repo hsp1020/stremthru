@@ -177,6 +177,8 @@ func TestNewCompleteTaskAvoidsTaskListing(t *testing.T) {
 			return jsonResponse(r, 200, `{"task":{"id":"task","file_id":"complete","phase":"PHASE_TYPE_COMPLETE"}}`)
 		case r.URL.Path == "/drive/v1/files/complete":
 			f := mockFile("complete", "video.mkv", FileKindFile, hash)
+			f.Medias = []FileMedia{{}}
+			f.Medias[0].Link.URL = "https://cdn.mypikpak.com/media"
 			return fileResponse(r, f)
 		default:
 			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
@@ -193,6 +195,20 @@ func TestNewCompleteTaskAvoidsTaskListing(t *testing.T) {
 		t.Fatalf("unexpected repeated requests: %v", counts)
 	}
 
+	link, err := s.GenerateLink(&store.GenerateLinkParams{Ctx: ctx.Ctx, Link: add.Files[0].Link})
+	if err != nil || !link.PikPakFreshSave {
+		t.Fatalf("fresh root not carried to file: %v %v", link, err)
+	}
+	other := Ctx{Ctx: store.Ctx{APIKey: "other:test"}}
+	if s.freshSaves.Has(s.getCacheKey(other, "root:complete")) {
+		t.Fatal("fresh root leaked across accounts")
+	}
+	// A retry after AddMagnet returns a drive-existing file can re-associate
+	// a known in-progress magnet even when the initial task had no file ID.
+	s.rememberFreshRoot(ctx, hash, "late-root")
+	if !s.freshSaves.Has(s.getCacheKey(ctx, "root:late-root")) {
+		t.Fatal("late task root not associated")
+	}
 	fields := map[string]any{}
 	listFields := timing.Fields()
 	for i := 0; i < len(listFields); i += 2 {

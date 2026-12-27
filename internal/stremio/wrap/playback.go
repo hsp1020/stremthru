@@ -1,6 +1,7 @@
 package stremio_wrap
 
 import (
+	"errors"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -28,9 +29,9 @@ var stremLinkCache = cache.NewCache[string](&cache.CacheConfig{
 	Lifetime: 3 * time.Hour,
 })
 
-func redirectToStaticVideo(w http.ResponseWriter, r *http.Request, cacheKey string, videoName string) {
+func redirectToStaticVideo(w http.ResponseWriter, r *http.Request, cacheKey string, videoName string, lifetime time.Duration) {
 	url := store_video.Redirect(videoName, w, r)
-	stremLinkCache.AddWithLifetime(cacheKey, url, 1*time.Minute)
+	stremLinkCache.AddWithLifetime(cacheKey, url, lifetime)
 }
 
 var stremGroup singleflight.Group
@@ -79,11 +80,14 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 
 	cacheKey := strings.Join([]string{ctx.ClientIP, string(storeCode), ctx.StoreAuthToken, magnetHash, strconv.Itoa(fileIdx), fileName, query.Encode()}, ":")
 	if storeCode == store.StoreCodePikPak && !config.StoreContentProxy.IsEnabled(string(store.StoreNamePikPak)) {
-		cacheKey += ":pikpak-direct"
+		cacheKey += ":pikpak-direct-ready-v1"
 	}
 
 	stremLink := ""
 	if stremLinkCache.Get(cacheKey, &stremLink) {
+		if ctx.Store.GetName() == store.StoreNamePikPak && strings.Contains(stremLink, "/v0/store/_/static/downloading.mp4") {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		shared.MarkPikPakRedirect(r, &ctx.Context, stremLink, true)
 		log.Debug("redirecting to cached stream link")
 		http.Redirect(w, r, stremLink, http.StatusFound)
@@ -207,6 +211,9 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 		}
 
 		glRes, err := shared.GenerateStremThruLink(r, &ctx.Context, link, fileName)
+		if errors.Is(err, shared.ErrPikPakMediaNotReady) {
+			return &stremResult{error_level: logger.LevelWarn, error_log: "PikPak media not ready", error_video: store_video.StoreVideoNameDownloading}, err
+		}
 		if err != nil {
 			return &stremResult{
 				error_level: logger.LevelError,
@@ -234,7 +241,11 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 	if strem.error_log != "" {
 		ctx.PlaybackTiming.SetOutcome("status_video")
 		log.Log(strem.error_level, strem.error_log, "error", err, "store.name", ctx.Store.GetName())
-		redirectToStaticVideo(w, r, cacheKey, strem.error_video)
+		ttl := shared.PlaybackStatusVideoTTL(ctx.Store.GetName(), strem.error_video)
+		if ttl == shared.PikPakReadinessNoticeTTL {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+		redirectToStaticVideo(w, r, cacheKey, strem.error_video, ttl)
 		return
 	}
 

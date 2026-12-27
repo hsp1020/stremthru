@@ -645,6 +645,11 @@ func (s *StoreClient) ListMagnets(params *store.ListMagnetsParams) (*store.ListM
 
 func (s *StoreClient) RemoveMagnet(params *store.RemoveMagnetParams) (*store.RemoveMagnetData, error) {
 	ctx := Ctx{Ctx: params.Ctx}
+	// Capture exact completed transfer IDs while the file is still present.
+	taskIDs, historyErr := s.completedTransferTaskIDs(ctx, params.Id)
+	if historyErr != nil {
+		log.Warn("PikPak transfer history lookup failed; proceeding with file trash")
+	}
 	start := time.Now()
 	_, err := s.client.Trash(&TrashParams{
 		Ctx: ctx,
@@ -657,6 +662,9 @@ func (s *StoreClient) RemoveMagnet(params *store.RemoveMagnetParams) (*store.Rem
 
 	s.invalidateFile(ctx, "", params.Id)
 	s.markDriveDirty(ctx)
+	if historyErr == nil {
+		s.cleanupCompletedTransfers(ctx, taskIDs)
+	}
 
 	data := &store.RemoveMagnetData{
 		Id: params.Id,

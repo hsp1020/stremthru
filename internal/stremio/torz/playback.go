@@ -49,8 +49,6 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	log := server.GetReqCtx(r).Log
-
 	magnetHash, encodedLink, _ := strings.Cut(r.PathValue("magnetHash"), "-")
 	fileName := r.PathValue("fileName")
 	fileIdx := -1
@@ -75,13 +73,22 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 
 	s := ud.GetStoreByCode(r.PathValue("storeCode"))
 	ctx.Store, ctx.StoreAuthToken = s.Store, s.AuthToken
+	handleResolvedStrem(w, r, ctx, sid, magnetHash, encodedLink, fileName, fileIdx, nil)
+}
+
+// The resolved HTTP playback handler is shared with tests after userdata
+// authentication. Track override is nil in production.
+func handleResolvedStrem(w http.ResponseWriter, r *http.Request, ctx *Ctx, sid, magnetHash, encodedLink, fileName string, fileIdx int, trackOverride func(*store.GetMagnetData, store.File, string, bool)) {
+	log := server.GetReqCtx(r).Log
 	defer shared.BeginPikPakPlayback(r, &ctx.Context, "torz")()
-	storeCode := s.Store.GetName().Code()
+	storeCode := ctx.Store.GetName().Code()
 
 	cacheKey := strings.Join([]string{ctx.ClientIP, string(storeCode), ctx.StoreAuthToken, sid, magnetHash, strconv.Itoa(fileIdx), fileName}, ":")
 	if storeCode == store.StoreCodePikPak && !config.StoreContentProxy.IsEnabled(string(store.StoreNamePikPak)) {
 		cacheKey += ":pikpak-direct-ready-v1"
 	}
+
+	cacheKey += stremio_shared.PikPakEpisodeCacheSuffix(storeCode, sid)
 
 	stremLink := ""
 	if stremLinkCache.Get(cacheKey, &stremLink) {
@@ -221,38 +228,51 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 		}
 
 		var file store.File
-		if strings.Contains(sid, ":") {
-			if file = stremio_shared.MatchFileByStremId(magnet.Name, videoFiles, sid, magnetHash, storeCode); file != nil {
-				log.Debug("matched file using strem id", "sid", sid, "filename", file.GetName())
-			}
-		}
-		if file == nil && fileName != "" {
-			if file = stremio_shared.MatchFileByName(videoFiles, fileName); file != nil {
-				log.Debug("matched file using filename", "filename", file.GetName())
-			}
-		}
-		if file == nil {
-			if file = stremio_shared.MatchFileByIdx(videoFiles, fileIdx, storeCode); file != nil {
-				log.Debug("matched file using fileidx", "fileidx", file.GetIdx(), "filename", file.GetName())
-			}
-		}
-		if file == nil && isIMDBId && (!strings.Contains(sid, ":") || len(videoFiles) == 1) {
-			if file = stremio_shared.MatchFileByLargestSize(videoFiles); file != nil {
-				log.Debug("matched file using largest size", "filename", file.GetName())
-				shouldTagStream = len(videoFiles) == 1
-			}
-		}
-
-		go func() {
-			buddy.TrackMagnet(ctx.Store, magnet.Hash, magnet.Name, magnet.Size, magnet.Private, magnet.Files, torrent_info.GetCategoryFromStremId(sid, ""), magnet.Status != store.MagnetStatusDownloaded, ctx.StoreAuthToken)
-			if shouldTagStream && file != nil {
-				if isIMDBId {
-					torrent_stream.TagStremId(magnet.Hash, file.GetPath(), sid)
-				} else if isAnimeId {
-					torrent_stream.TagAnimeStremId(magnet.Hash, file.GetPath(), sid)
+		if stremio_shared.NeedsPikPakEpisodeResolution(storeCode, sid) {
+			selection := stremio_shared.ResolvePikPakEpisode(magnet.Name, videoFiles, sid, magnetHash, fileName, nil)
+			file = selection.File
+			shouldTagStream = shouldTagStream && selection.TagSafe
+			log.Info("PikPak episode selection", "season", selection.Season, "episode", selection.Episode, "method", selection.Method, "candidates", selection.CandidateCount, "matched", file != nil)
+		} else {
+			if strings.Contains(sid, ":") {
+				if file = stremio_shared.MatchFileByStremId(magnet.Name, videoFiles, sid, magnetHash, storeCode); file != nil {
+					log.Debug("matched file using strem id", "sid", sid, "filename", file.GetName())
 				}
 			}
-		}()
+			if file == nil && fileName != "" {
+				if file = stremio_shared.MatchFileByName(videoFiles, fileName); file != nil {
+					log.Debug("matched file using filename", "filename", file.GetName())
+				}
+			}
+			if file == nil {
+				if file = stremio_shared.MatchFileByIdx(videoFiles, fileIdx, storeCode); file != nil {
+					log.Debug("matched file using fileidx", "fileidx", file.GetIdx(), "filename", file.GetName())
+				}
+			}
+			if file == nil && isIMDBId && (!strings.Contains(sid, ":") || len(videoFiles) == 1) {
+				if file = stremio_shared.MatchFileByLargestSize(videoFiles); file != nil {
+					log.Debug("matched file using largest size", "filename", file.GetName())
+					shouldTagStream = len(videoFiles) == 1
+				}
+			}
+
+		}
+
+		if trackOverride != nil {
+			trackOverride(magnet, file, sid, shouldTagStream)
+		} else {
+			go func() {
+				buddy.TrackMagnet(ctx.Store, magnet.Hash, magnet.Name, magnet.Size, magnet.Private, magnet.Files, torrent_info.GetCategoryFromStremId(sid, ""), magnet.Status != store.MagnetStatusDownloaded, ctx.StoreAuthToken)
+				if shouldTagStream && file != nil {
+					if isIMDBId {
+						torrent_stream.TagStremId(magnet.Hash, file.GetPath(), sid)
+					} else if isAnimeId {
+						torrent_stream.TagAnimeStremId(magnet.Hash, file.GetPath(), sid)
+					}
+				}
+			}()
+
+		}
 
 		link := ""
 		if file != nil {
@@ -266,7 +286,11 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 			}, nil
 		}
 
-		glRes, err := shared.GenerateStremThruLink(r, &ctx.Context, link, fileName)
+		selectedFilename := fileName
+		if stremio_shared.NeedsPikPakEpisodeResolution(storeCode, sid) {
+			selectedFilename = file.GetName()
+		}
+		glRes, err := shared.GenerateStremThruLink(r, &ctx.Context, link, selectedFilename)
 		if errors.Is(err, shared.ErrPikPakMediaNotReady) {
 			return &stremResult{error_level: logger.LevelWarn, error_log: "PikPak media not ready", error_video: store_video.StoreVideoNameDownloading}, err
 		}

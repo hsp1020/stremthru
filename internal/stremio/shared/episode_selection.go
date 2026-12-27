@@ -1,0 +1,295 @@
+package stremio_shared
+
+import (
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/MunifTanjim/stremthru/internal/torrent_stream"
+	"github.com/MunifTanjim/stremthru/store"
+)
+
+var imdbEpisodeID = regexp.MustCompile(`^tt[0-9]+:([0-9]+):([0-9]+)$`)
+
+// Restrict the behavioral correction to PikPak IMDb episode playback. Movie,
+// Kitsu/MAL/AniDB absolute episode handling and all other providers retain
+// their existing routing and matching.
+func NeedsPikPakEpisodeResolution(code store.StoreCode, sid string) bool {
+	return code == store.StoreCodePikPak && strings.HasPrefix(sid, "tt") && strings.Contains(sid, ":")
+}
+
+// Cache generation changes only the affected episodic redirects; no existing
+// wrong cached URL can bypass the resolver after deployment.
+func PikPakEpisodeCacheSuffix(code store.StoreCode, sid string) string {
+	if NeedsPikPakEpisodeResolution(code, sid) {
+		return ":episode-evidence-v1"
+	}
+	return ""
+}
+
+type EpisodeFileSelection struct {
+	File            store.File
+	Method          string
+	Season, Episode int
+	CandidateCount  int
+	TagSafe         bool
+}
+type episodeCandidate struct {
+	file                          store.File
+	evidence                      episodeEvidence
+	season                        int
+	seasonKnown, positiveConflict bool
+	requestedSeasonContext        bool
+}
+
+func normalizedFilePath(p string) string {
+	return strings.TrimPrefix(path.Clean(strings.ReplaceAll(p, "\\", "/")), "/")
+}
+func fileParentSeason(f store.File) (int, bool, bool) {
+	d := path.Dir(normalizedFilePath(f.GetPath()))
+	found := -1
+	for _, part := range strings.Split(d, "/") {
+		e := parseEpisodeEvidence(part)
+		if e.seasonRange || len(e.seasons) > 1 {
+			continue
+		} // higher ancestor range doesn't identify a season
+		if n, ok := uniqueNumber(e.seasons); ok {
+			if found != -1 && n != found {
+				return -1, false, true
+			}
+			found = n
+		}
+	}
+	return found, found != -1, false
+}
+
+func exactCandidate(candidates []episodeCandidate, hint string) (store.File, bool) {
+	if hint == "" {
+		return nil, false
+	}
+	var found store.File
+	for _, c := range candidates {
+		f := c.file
+		if f.GetName() == hint || normalizedFilePath(f.GetPath()) == normalizedFilePath(hint) {
+			if found != nil {
+				return nil, false
+			}
+			found = f
+		}
+	}
+	return found, found != nil
+}
+
+type episodeTag struct {
+	path, name string
+	size       int64
+}
+type episodeTagLookup func() *episodeTag
+
+// resolveEpisodeFile is the shared strict evidence selector used by both
+// wrap and torz. Only actual files can identify an episode. Parent seasons
+// are used to fill a missing season, never an episode number.
+func resolveEpisodeFile(folder string, files []store.File, sid, hint string, pattern *regexp.Regexp, lookup episodeTagLookup) EpisodeFileSelection {
+	out := EpisodeFileSelection{Season: -1, Episode: -1, Method: "invalid_episode_id"}
+	match := imdbEpisodeID.FindStringSubmatch(sid)
+	if len(match) != 3 {
+		return out
+	}
+	season, err1 := strconv.Atoi(match[1])
+	episode, err2 := strconv.Atoi(match[2])
+	if err1 != nil || err2 != nil || season < 0 || season > 999 || episode <= 0 || episode > 9999 {
+		return out
+	}
+	out.Season = season
+	out.Episode = episode
+	if len(files) == 0 {
+		out.Method = "no_video"
+		return out
+	}
+	root := parseEpisodeEvidence(folder)
+	rootSeason, rootKnown := uniqueNumber(root.seasons)
+	rootKnown = rootKnown && !root.seasonRange
+	rootConsistent := rootKnown
+	contextConsistent := len(root.seasons) == 0 && !root.seasonRange
+	all := make([]episodeCandidate, 0, len(files))
+	for _, f := range files {
+		e := parseEpisodeEvidence(f.GetName())
+		if e.seasonRange || len(e.seasons) > 1 {
+			contextConsistent = false
+		}
+		if n, ok := uniqueNumber(e.seasons); ok && n != season {
+			contextConsistent = false
+		}
+		if n, ok, conflict := fileParentSeason(f); conflict || (ok && n != season) {
+			contextConsistent = false
+		}
+		if n, ok := uniqueNumber(e.seasons); ok && rootKnown && n != rootSeason {
+			rootConsistent = false
+		}
+		if n, ok, _ := fileParentSeason(f); ok && rootKnown && n != rootSeason {
+			rootConsistent = false
+		}
+		all = append(all, episodeCandidate{file: f, evidence: e, season: -1})
+	}
+	// First establish season evidence, so Korean Part/부 only contributes
+	// when it has an unambiguous season in an actual file context.
+	partNumbers := map[int]struct{}{}
+	for i := range all {
+		c := &all[i]
+		e := c.evidence
+		n, direct := uniqueNumber(e.seasons)
+		local, localKnown, localConflict := fileParentSeason(c.file)
+		if e.seasonRange || len(e.seasons) > 1 || localConflict {
+			c.positiveConflict = true
+		} else if direct {
+			c.season, c.seasonKnown = n, true
+			if localKnown && local != n {
+				c.positiveConflict = true
+			}
+		} else if localKnown {
+			c.season, c.seasonKnown = local, true
+			if rootKnown && rootSeason != local {
+				c.positiveConflict = true
+			}
+		} else if rootConsistent {
+			c.season, c.seasonKnown = rootSeason, true
+		} else if contextConsistent {
+			// Source selection already supplied an IMDb season. If neither
+			// the folder nor its files contradict that season, use the unique
+			// local explicit episode in that requested context. Applies
+			// equally to S1/S2/S5; never converts absolute episode numbers.
+			c.season, c.seasonKnown = season, true
+			c.requestedSeasonContext = true
+		}
+		if c.seasonKnown && c.season != season {
+			c.positiveConflict = true
+		}
+		if rootKnown && rootSeason != season && !direct && !localKnown {
+			c.positiveConflict = true
+		}
+		if n, ok := uniqueNumber(e.parts); ok && len(e.episodes) == 0 && c.seasonKnown && !c.requestedSeasonContext && c.season == season && !e.episodeRange && !e.episodePack && !c.positiveConflict {
+			partNumbers[n] = struct{}{}
+		}
+	}
+	confirmed := []episodeCandidate{}
+	for i := range all {
+		c := &all[i]
+		e := c.evidence
+		n, known := uniqueNumber(e.episodes)
+		if len(e.episodes) == 0 {
+			// A bare 1부 may be a part rather than an episode. Direct season
+			// evidence or a coherent multi-file part-number sequence plus a
+			// verified season is required before treating it as an episode.
+			_, directSeason := uniqueNumber(e.seasons)
+			if part, ok := uniqueNumber(e.parts); ok && c.seasonKnown && !c.requestedSeasonContext && (directSeason || len(partNumbers) > 1) {
+				n, known = part, true
+			}
+		}
+		if e.episodeRange || e.episodePack || len(e.episodes) > 1 {
+			c.positiveConflict = true
+			continue
+		}
+		if known && n != episode {
+			c.positiveConflict = true
+			continue
+		}
+		if !c.positiveConflict && known && c.seasonKnown && c.season == season {
+			confirmed = append(confirmed, *c)
+		}
+	}
+	strong := []episodeCandidate{}
+	for _, c := range confirmed {
+		if !c.requestedSeasonContext {
+			strong = append(strong, c)
+		}
+	}
+	if len(strong) > 0 {
+		confirmed = strong
+	}
+	out.CandidateCount = len(confirmed)
+	selectFile := func(f store.File, method string) EpisodeFileSelection {
+		out.File = f
+		out.Method = method
+		for _, c := range confirmed {
+			if c.file == f {
+				out.TagSafe = !c.requestedSeasonContext
+				if c.requestedSeasonContext {
+					out.Method = "requested_season_" + method
+				}
+				break
+			}
+		}
+		return out
+	}
+	if len(confirmed) == 1 {
+		return selectFile(confirmed[0].file, "explicit_episode")
+	}
+	if len(confirmed) > 1 {
+		if f, ok := exactCandidate(confirmed, hint); ok {
+			return selectFile(f, "confirmed_filename")
+		}
+		if lookup != nil {
+			if tag := lookup(); tag != nil {
+				var matched store.File
+				for _, c := range confirmed {
+					f := c.file
+					if normalizedFilePath(f.GetPath()) == normalizedFilePath(tag.path) && tag.path != "" && (tag.size <= 0 || f.GetSize() == tag.size) {
+						if matched != nil {
+							matched = nil
+							break
+						}
+						matched = f
+					}
+				}
+				if matched == nil && tag.name != "" {
+					if f, ok := exactCandidate(confirmed, tag.name); ok && (tag.size <= 0 || f.GetSize() == tag.size) {
+						matched = f
+					}
+				}
+				if matched != nil {
+					return selectFile(matched, "confirmed_tag")
+				}
+			}
+		}
+		if pattern != nil {
+			var matched store.File
+			for _, c := range confirmed {
+				if pattern.MatchString(c.file.GetName()) {
+					if matched != nil {
+						matched = nil
+						break
+					}
+					matched = c.file
+				}
+			}
+			if matched != nil {
+				return selectFile(matched, "confirmed_pattern")
+			}
+		}
+		// Multiple variants may have the same label but can be partial,
+		// alternate audio, or different encodes. Don't arbitrarily pick.
+		out.Method = "ambiguous_confirmed_episode"
+		return out
+	}
+	if len(all) == 1 && !all[0].positiveConflict {
+		out.File = all[0].file
+		out.Method = "single_file_no_contradiction"
+		return out
+	}
+	out.Method = "no_confirmed_episode"
+	return out
+}
+
+func ResolvePikPakEpisode(folder string, files []store.File, sid, hash, hint string, pattern *regexp.Regexp) EpisodeFileSelection {
+	return resolveEpisodeFile(folder, files, sid, hint, pattern, func() *episodeTag {
+		if hash == "" {
+			return nil
+		}
+		tag, err := torrent_stream.GetFile(hash, sid)
+		if err != nil || tag == nil {
+			return nil
+		}
+		return &episodeTag{path: tag.Path, name: tag.Name, size: tag.Size}
+	})
+}

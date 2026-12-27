@@ -1,0 +1,74 @@
+name: StremThru VPS deploy
+run-name: VPS deployment ${{ inputs.verification || github.event.workflow_run.head_sha }}
+on:
+  workflow_run:
+    workflows: [PikPak Docker]
+    branches: [main]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      verification:
+        description: One-time setup verification identifier
+        required: false
+        type: string
+
+permissions:
+  actions: read
+
+concurrency:
+  group: stremthru-vps-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: >-
+      github.repository == 'hsp1020/stremthru' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+        (vars.STREMTHRU_AUTO_DEPLOY == 'true' &&
+         github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.head_branch == 'main' &&
+         github.event.workflow_run.head_repository.full_name == github.repository &&
+         (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Resolve newest successfully published image
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/pikpak-docker.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty')"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "No successful Docker release found"; exit 1; }
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+          echo "Published revision: $sha"
+      - name: Update only StremThru on VPS
+        env:
+          RELEASE_SHA: ${{ steps.release.outputs.sha }}
+          DEPLOY_HOST: ${{ secrets.STREMTHRU_DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.STREMTHRU_DEPLOY_PORT }}
+          DEPLOY_USER: ${{ secrets.STREMTHRU_DEPLOY_USER }}
+          DEPLOY_KEY: ${{ secrets.STREMTHRU_DEPLOY_KEY }}
+          DEPLOY_KNOWN_HOST: ${{ secrets.STREMTHRU_DEPLOY_KNOWN_HOST }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$DEPLOY_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]
+          [[ "$DEPLOY_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
+          [[ "$DEPLOY_PORT" =~ ^[0-9]{1,5}$ ]]
+          (( 10#$DEPLOY_PORT >= 1 && 10#$DEPLOY_PORT <= 65535 ))
+          [[ -n "$DEPLOY_KEY" && -n "$DEPLOY_KNOWN_HOST" ]]
+          umask 077
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$tmp/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOST" > "$tmp/known_hosts"
+          ssh -T -p "$DEPLOY_PORT" -i "$tmp/key" \
+            -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$tmp/known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 \
+            -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+            -- "$DEPLOY_USER@$DEPLOY_HOST" "deploy $RELEASE_SHA"

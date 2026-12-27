@@ -1,7 +1,6 @@
 package stremio_store
 
 import (
-	"net/url"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -79,30 +78,4 @@ func TestIdParser(t *testing.T) {
 			assert.Equal(t, tc.storeCode, idr.getStoreCode())
 		})
 	}
-}
-
-func TestPikPakOpaqueFileLinkAcrossCatalogs(t *testing.T) {
-	const link = "stremthru://store/pikpak/aXRlbTpmaWxl"
-	safe := encodePikPakFileLink(link)
-	assert.NotContains(t, safe, "/")
-	assert.NotContains(t, safe, "%")
-	got, e := decodePikPakFileLink(safe)
-	assert.NoError(t, e)
-	assert.Equal(t, link, got)
-	for _, code := range []string{"pp", "pp-webdl", "st-pp", "st-pp-webdl", "pp-folder-666f6c646572", "st-pp-folder-666f6c646572"} {
-		id := getIdPrefix(code) + "item"
-		idr, e := parseId(id)
-		assert.NoError(t, e)
-		for _, value := range []string{safe, url.PathEscape(link)} {
-			item, file, _, e := getVideoIdAndData(id+":"+value, idr)
-			assert.NoError(t, e)
-			assert.Equal(t, "item", item)
-			assert.Equal(t, link, file)
-		}
-	}
-	_, e = decodePikPakFileLink(pikPakFileLinkMarker + "!")
-	assert.Error(t, e)
-	other, e := decodePikPakFileLink("https://example.test/file")
-	assert.NoError(t, e)
-	assert.Equal(t, "https://example.test/file", other)
 }

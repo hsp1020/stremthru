@@ -18,6 +18,7 @@ const pikPakProbeBytes int64 = 32768
 
 type pikPakProbeResult struct {
 	outcome                          string
+	storageClass, coldDescription    string
 	status                           int
 	requestedStart, requestedEnd     int64
 	contentLength                    int64
@@ -30,7 +31,7 @@ func (p pikPakProbeResult) fields() []any {
 	return []any{"result", p.outcome, "http_status", p.status,
 		"requested_start", p.requestedStart, "requested_end", p.requestedEnd,
 		"content_length", p.contentLength, "range_start", p.rangeStart, "range_end", p.rangeEnd, "range_total", p.rangeTotal,
-		"bytes_read", p.bytesRead, "header_ms", p.headerMS, "first_byte_ms", p.firstByteMS, "elapsed_ms", p.elapsedMS}
+		"bytes_read", p.bytesRead, "storage_class", p.storageClass, "cold_description", p.coldDescription, "header_ms", p.headerMS, "first_byte_ms", p.firstByteMS, "elapsed_ms", p.elapsedMS}
 }
 
 func validPikPakProbeURL(u *url.URL) bool {
@@ -100,7 +101,7 @@ func parsePikPakRange(v string, reqStart, reqEnd int64) (start, end, total int64
 	return
 }
 
-func readPikPakCDNRange(ctx context.Context, client *http.Client, link string, reqStart, reqEnd int64) (result pikPakProbeResult) {
+func readPikPakCDNRange(ctx context.Context, client *http.Client, link string, reqStart, reqEnd int64, stopOnColdHeader ...bool) (result pikPakProbeResult) {
 	result = pikPakProbeResult{outcome: "request_error", requestedStart: reqStart, requestedEnd: reqEnd, contentLength: -1, rangeStart: -1, rangeEnd: -1, rangeTotal: -1, headerMS: -1, firstByteMS: -1}
 	start := time.Now()
 	ms := func() float64 { return float64(time.Since(start).Microseconds()) / 1000 }
@@ -121,7 +122,12 @@ func readPikPakCDNRange(ctx context.Context, client *http.Client, link string, r
 	}
 	defer resp.Body.Close()
 	result.status = resp.StatusCode
+	result.storageClass, result.coldDescription = coldHeaderValues(resp.Header)
 	result.contentLength = resp.ContentLength
+	if len(stopOnColdHeader) > 0 && stopOnColdHeader[0] && pikPakExplicitCold(result) {
+		result.outcome = "cold_header"
+		return
+	}
 	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
 		result.outcome = "http_status"
 		return

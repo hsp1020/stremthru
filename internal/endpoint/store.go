@@ -1,6 +1,8 @@
 package endpoint
 
 import (
+	"context"
+	"errors"
 	"mime/multipart"
 	"net/http"
 	"strconv"
@@ -409,6 +411,16 @@ type GenerateLinkPayload struct {
 	Link string `json:"link"`
 }
 
+func tryPikPakWaitLink(ctx *storecontext.Context, lockedLink string, data *store.GenerateLinkData, err error) *store.GenerateLinkData {
+	if ctx.Store.GetName() != store.StoreNamePikPak || !errors.Is(err, shared.ErrPikPakColdMediaNotReady) || data == nil {
+		return nil
+	}
+	if waitURL, ok := shared.IssuePikPakWaitURL(ctx.StoreAuthToken, lockedLink, data.Link); ok {
+		return &store.GenerateLinkData{Link: waitURL}
+	}
+	return nil
+}
+
 func handleStoreLinkGenerate(w http.ResponseWriter, r *http.Request) {
 	if !shared.IsMethod(r, http.MethodPost) {
 		shared.ErrorMethodNotAllowed(r).Send(w, r)
@@ -424,8 +436,28 @@ func handleStoreLinkGenerate(w http.ResponseWriter, r *http.Request) {
 
 	ctx := storecontext.Get(r)
 	defer shared.BeginPikPakPlayback(r, ctx, "api_generate_link")()
-	link, err := shared.GenerateStremThruLink(r, ctx, payload.Link, "")
-	if err == nil && link != nil {
+	link, err := shared.GenerateStoreAPIStremThruLink(r, ctx, payload.Link, "")
+	waitIssued := false
+	if waitLink := tryPikPakWaitLink(ctx, payload.Link, link, err); waitLink != nil {
+		link = waitLink
+		err = nil
+		waitIssued = true
+		ctx.PlaybackTiming.SetOutcome("wait_url")
+		w.Header().Set("Cache-Control", "private, no-store")
+	}
+	if ctx.Store.GetName() == store.StoreNamePikPak && errors.Is(err, shared.ErrPikPakMediaNotReady) {
+		// Store API clients (including AIOStreams) map TIMEOUT to the
+		// downloading notice. Do not convert unrelated failures or retry here.
+		link = nil
+		err = &server.LegacyError{
+			Type:       server.LegacyErrorTypeStore,
+			Code:       "TIMEOUT",
+			Msg:        shared.ErrPikPakMediaNotReady.Error(),
+			StatusCode: http.StatusRequestTimeout,
+			StoreName:  string(store.StoreNamePikPak),
+		}
+	}
+	if err == nil && link != nil && !waitIssued {
 		ctx.PlaybackTiming.SetOutcome("link_ready")
 		go torz.TryQueueMediaInfoProbe(ctx, payload.Link, link)
 	}
@@ -454,6 +486,57 @@ func handleStatic(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// The player has the opaque bearer capability, not the Store API credentials.
+func handlePikPakWait(w http.ResponseWriter, r *http.Request) {
+	handlePikPakWaitWith(w, r, shared.ResolvePikPakWait, shared.PikPakWaitNoticeURL)
+}
+
+func handlePikPakWaitWith(w http.ResponseWriter, r *http.Request,
+	resolve func(context.Context, string, string) (string, shared.PikPakWaitStatus), notice func() string) {
+	if rc := server.GetReqCtxFromContext(r.Context()); rc != nil {
+		// The bearer and arbitrary request input must never enter HTTP logs.
+		rc.NoRequestLog = true
+		rc.ReqPath = "/v0/store/_/pikpak-wait/{capability}"
+		rc.ReqQuery = nil
+	}
+	w.Header().Set("Cache-Control", "private, no-store, max-age=0")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	if !shared.PikPakWaitEnabled() {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if r.URL.RawQuery != "" {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	link, status := resolve(r.Context(), r.PathValue("capability"), r.Header.Get("Range"))
+	switch status {
+	case shared.PikPakWaitTimedOut:
+		link = notice()
+		if link == "" {
+			w.WriteHeader(http.StatusRequestTimeout)
+			return
+		}
+	case shared.PikPakWaitReady:
+		// Never transfer media contents through this endpoint.
+	case shared.PikPakWaitCanceled:
+		w.WriteHeader(http.StatusRequestTimeout)
+		return
+	default:
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	// 307 retains the player's method and Range semantics. Write no HTML
+	// response containing the signed location; it appears only in Location.
+	w.Header().Set("Location", link)
+	w.WriteHeader(http.StatusTemporaryRedirect)
+}
+
 func AddStoreEndpoints(mux *http.ServeMux) {
 	withCors := server.Middleware(shared.EnableCORS)
 	withStore := server.Middleware(StoreContext, RequireStore)
@@ -468,4 +551,5 @@ func AddStoreEndpoints(mux *http.ServeMux) {
 	}
 
 	mux.HandleFunc("/v0/store/_/static/{video}", withCors(handleStatic))
+	mux.HandleFunc("/v0/store/_/pikpak-wait/{capability}", handlePikPakWait)
 }

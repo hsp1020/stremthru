@@ -28,8 +28,20 @@ func PlaybackStatusVideoTTL(name store.StoreName, videoName string) time.Duratio
 
 var ErrPikPakMediaNotReady = errors.New("PikPak media data not yet available")
 
+// A confirmed archive/advertised-empty partial response may issue a wait
+// capability. Generic busy or incomplete cases still use the old notice.
+var ErrPikPakColdMediaNotReady = fmt.Errorf("PikPak cold media: %w", ErrPikPakMediaNotReady)
+
+func pikPakNotReady(cold bool) error {
+	if cold {
+		return ErrPikPakColdMediaNotReady
+	}
+	return ErrPikPakMediaNotReady
+}
+
 type pikPakReadinessState struct {
 	ready      bool
+	cold       bool
 	retryAfter time.Time
 }
 
@@ -49,6 +61,9 @@ func newPikPakReadinessGate() *pikPakReadinessGate {
 var pikPakReadiness = newPikPakReadinessGate()
 
 func pikPakReadinessKey(account, lockedLink string) string {
+	if _, fileKey, ok := pikPakColdIdentity(account, lockedLink); ok {
+		return fileKey
+	}
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(account+"\x00"+lockedLink)))
 }
 
@@ -67,16 +82,16 @@ const (
 	pikPakReadinessIncomplete
 )
 
-func probePikPakReadiness(ctx context.Context, client *http.Client, link string, first int64, report func(string, int, pikPakProbeResult), attempt int) pikPakReadinessResult {
+func probePikPakReadiness(ctx context.Context, client *http.Client, link string, first int64, report func(string, int, pikPakProbeResult), attempt int, stopOnColdHeader ...bool) pikPakReadinessResult {
 	read := func(sample string, start, end int64) pikPakProbeResult {
 		ctx, cancel := context.WithTimeout(ctx, time.Second)
 		defer cancel()
-		p := readPikPakCDNRange(ctx, client, link, start, end)
+		p := readPikPakCDNRange(ctx, client, link, start, end, stopOnColdHeader...)
 		report(sample, attempt, p)
 		return p
 	}
 	head := read("requested", first, first+pikPakProbeBytes-1)
-	if pikPakIncomplete(head) {
+	if pikPakIncomplete(head) || pikPakColdEvidence(head) {
 		return pikPakReadinessIncomplete
 	}
 	if head.outcome != "ok" {
@@ -86,7 +101,7 @@ func probePikPakReadiness(ctx context.Context, client *http.Client, link string,
 		tail := max(0, head.rangeTotal-pikPakProbeBytes)
 		if tail != first {
 			p := read("tail", tail, head.rangeTotal-1)
-			if pikPakIncomplete(p) {
+			if pikPakIncomplete(p) || pikPakColdEvidence(p) {
 				return pikPakReadinessIncomplete
 			}
 			if p.outcome != "ok" {
@@ -108,7 +123,7 @@ func (g *pikPakReadinessGate) check(ctx context.Context, client *http.Client, ac
 		return nil
 	}
 	if found && time.Now().Before(state.retryAfter) {
-		return ErrPikPakMediaNotReady
+		return pikPakNotReady(state.cold)
 	}
 	u, err := url.Parse(link)
 	if err != nil || !validPikPakProbeURL(u) {
@@ -125,7 +140,7 @@ func (g *pikPakReadinessGate) check(ctx context.Context, client *http.Client, ac
 			return nil, nil
 		}
 		if known && time.Now().Before(current.retryAfter) {
-			return nil, ErrPikPakMediaNotReady
+			return nil, pikPakNotReady(current.cold)
 		}
 		select {
 		case g.slots <- struct{}{}:
@@ -139,24 +154,39 @@ func (g *pikPakReadinessGate) check(ctx context.Context, client *http.Client, ac
 		}
 		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		firstResult := probePikPakReadiness(probeCtx, client, link, first, report, 1)
+		// Explicit archive headers are conclusive. Otherwise only two
+		// consecutive advertised, nonempty 206 ranges with zero payload
+		// establish cold; generic/auth/network failures never do.
+		explicitCold, zeroBody := false, false
+		observeReport := func(sample string, attempt int, p pikPakProbeResult) {
+			explicitCold = explicitCold || pikPakExplicitCold(p)
+			zeroBody = pikPakColdEvidence(p) && !pikPakExplicitCold(p)
+			report(sample, attempt, p)
+		}
+		firstResult := probePikPakReadiness(probeCtx, client, link, first, observeReport, 1, true)
 		if firstResult == pikPakReadinessReady {
 			g.states.AddWithLifetime(key, pikPakReadinessState{ready: true}, 3*time.Hour)
 			return nil, nil
 		}
-		if firstResult != pikPakReadinessIncomplete && !known {
-			return nil, nil
+		cold := explicitCold
+		if !cold {
+			firstZero := zeroBody
+			if firstResult != pikPakReadinessIncomplete && !known && !firstZero {
+				return nil, nil
+			}
+			select {
+			case <-time.After(retryDelay):
+			case <-probeCtx.Done():
+			}
+			explicitCold, zeroBody = false, false
+			if probeCtx.Err() == nil && probePikPakReadiness(probeCtx, client, link, first, observeReport, 2, true) == pikPakReadinessReady {
+				g.states.AddWithLifetime(key, pikPakReadinessState{ready: true}, 3*time.Hour)
+				return nil, nil
+			}
+			cold = explicitCold || (firstZero && zeroBody)
 		}
-		select {
-		case <-time.After(retryDelay):
-		case <-probeCtx.Done():
-		}
-		if probeCtx.Err() == nil && probePikPakReadiness(probeCtx, client, link, first, report, 2) == pikPakReadinessReady {
-			g.states.AddWithLifetime(key, pikPakReadinessState{ready: true}, 3*time.Hour)
-			return nil, nil
-		}
-		g.states.Add(key, pikPakReadinessState{retryAfter: time.Now().Add(PikPakReadinessNoticeTTL)})
-		return nil, ErrPikPakMediaNotReady
+		g.states.Add(key, pikPakReadinessState{cold: cold, retryAfter: time.Now().Add(PikPakReadinessNoticeTTL)})
+		return nil, pikPakNotReady(cold)
 	})
 	select {
 	case r := <-result:
@@ -166,14 +196,14 @@ func (g *pikPakReadinessGate) check(ctx context.Context, client *http.Client, ac
 	}
 }
 
-func checkPikPakPlaybackReady(r *http.Request, ctx *storecontext.Context, lockedLink string, data *store.GenerateLinkData) error {
+func checkPikPakPlaybackReady(r *http.Request, ctx *storecontext.Context, lockedLink string, data *store.GenerateLinkData, storeAPI bool) error {
 	t := ctx.PlaybackTiming
 	source := t.Source()
 	fresh := data.PikPakFreshSave || source == "new_save"
 	log := server.GetReqCtx(r).Log
 	done := t.Stage("cdn_readiness")
 	defer done()
-	return pikPakReadiness.check(r.Context(), pikPakProbeHTTP, ctx.StoreAuthToken, lockedLink, data.Link, fresh, pikPakRequestedStart(r.Header.Get("Range")), 350*time.Millisecond, func(sample string, attempt int, p pikPakProbeResult) {
+	return pikPakReadiness.check(r.Context(), pikPakProbeHTTP, ctx.StoreAuthToken, lockedLink, data.Link, fresh || storeAPI, pikPakRequestedStart(r.Header.Get("Range")), 100*time.Millisecond, func(sample string, attempt int, p pikPakProbeResult) {
 		fields := []any{"source", source, "link_cache_hit", false, "fresh_save_candidate", fresh, "sample", sample, "mode", "readiness", "attempt", attempt}
 		log.Info("PikPak CDN probe", append(fields, p.fields()...)...)
 	})

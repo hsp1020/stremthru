@@ -1,0 +1,175 @@
+package pikpak
+
+import (
+	"context"
+	"net/http"
+	"strconv"
+	"sync"
+	"time"
+)
+
+const (
+	resourceLookupWorkers         = 100
+	resourceLookupMinWorkers      = 8
+	resourceLookupWindow          = 20
+	resourceLookupRecoveryWindows = 2
+)
+
+// resourceLimiter is shared by all availability checks on this store client.
+// Only public resource/status requests use it; authentication and playback do not.
+type resourceLimiter struct {
+	mu                                    sync.Mutex
+	active, limit                         int
+	changed                               chan struct{}
+	epoch                                 uint64
+	cooldown                              time.Time
+	baseline                              time.Duration
+	samples, failed, healthy, slowWindows int
+	elapsed                               time.Duration
+}
+
+func newResourceLimiter() *resourceLimiter {
+	return &resourceLimiter{limit: resourceLookupWorkers, changed: make(chan struct{})}
+}
+
+func (l *resourceLimiter) acquire(ctx context.Context) (uint64, bool) {
+	for {
+		l.mu.Lock()
+		if ctx.Err() != nil {
+			l.mu.Unlock()
+			return 0, false
+		}
+		wait := time.Until(l.cooldown)
+		if wait <= 0 && l.active < l.limit {
+			l.active++
+			epoch := l.epoch
+			l.mu.Unlock()
+			return epoch, true
+		}
+		changed := l.changed
+		l.mu.Unlock()
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return 0, false
+			case <-timer.C:
+			}
+		} else {
+			select {
+			case <-ctx.Done():
+				return 0, false
+			case <-changed:
+			}
+		}
+	}
+}
+
+func (l *resourceLimiter) resetWindow() {
+	l.samples, l.failed, l.elapsed = 0, 0, 0
+}
+
+func (l *resourceLimiter) resize(limit int, reason string) {
+	if l.limit != limit {
+		log.Info("resource availability concurrency changed", "previous", l.limit, "limit", limit, "reason", reason)
+	}
+	l.limit = limit
+	l.epoch++
+	l.healthy, l.slowWindows = 0, 0
+	l.baseline = 0
+	l.resetWindow()
+}
+
+// A 429 pauses new requests (including other simultaneous search batches).
+// Retry-After is honored; the caller's deadline still bounds waiting.
+func resourceRetryAfter(value string) time.Duration {
+	if seconds, err := strconv.ParseInt(value, 10, 32); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	if until, err := http.ParseTime(value); err == nil {
+		if wait := time.Until(until); wait > 0 {
+			return wait
+		}
+	}
+	return time.Second
+}
+
+func (l *resourceLimiter) release(epoch uint64, duration time.Duration, success, measured bool, retryAfter time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	defer func() {
+		l.active--
+		close(l.changed)
+		l.changed = make(chan struct{})
+	}()
+
+	now := time.Now()
+	if retryAfter > 0 {
+		// Concurrent 429s in the same cooldown do not halve the limit repeatedly.
+		if !now.Before(l.cooldown) {
+			l.resize(max(resourceLookupMinWorkers, l.limit/2), "http_429")
+		}
+		if until := now.Add(retryAfter); until.After(l.cooldown) {
+			l.cooldown = until
+		}
+		return
+	}
+	// Ignore completions from an older limit and cancelled/cache-hit requests.
+	if !measured || epoch != l.epoch {
+		return
+	}
+	l.samples++
+	if success {
+		l.elapsed += duration
+	} else {
+		l.failed++
+	}
+	if l.samples < resourceLookupWindow {
+		return
+	}
+
+	n := l.samples - l.failed
+	var mean time.Duration
+	if n > 0 {
+		mean = l.elapsed / time.Duration(n)
+	}
+	// Relative latency change avoids penalizing a naturally slower network.
+	slow := l.baseline > 0 && mean >= 2*l.baseline && mean-l.baseline >= 250*time.Millisecond
+	if l.failed*5 >= l.samples {
+		l.resize(max(resourceLookupMinWorkers, l.limit/2), "errors")
+		return
+	}
+	if slow {
+		l.slowWindows++
+		l.healthy = 0
+		l.resetWindow()
+		if l.slowWindows >= 2 {
+			l.resize(max(resourceLookupMinWorkers, l.limit/2), "latency")
+		}
+		return
+	}
+	l.slowWindows = 0
+	if n > 0 {
+		if l.baseline == 0 {
+			l.baseline = mean
+		} else {
+			l.baseline = (3*l.baseline + mean) / 4
+		}
+	}
+	if l.failed == 0 {
+		l.healthy++
+	} else {
+		l.healthy = 0
+	}
+	l.resetWindow()
+	if l.limit < resourceLookupWorkers && l.healthy >= resourceLookupRecoveryWindows {
+		l.resize(min(resourceLookupWorkers, l.limit+max(1, l.limit/4)), "recovered")
+	}
+}
+
+func (l *resourceLimiter) currentLimit() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.limit
+}

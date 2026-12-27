@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"sync"
@@ -16,7 +17,6 @@ import (
 )
 
 const (
-	resourceLookupWorkers = 8
 	resourceLookupTimeout = 8 * time.Second
 )
 
@@ -42,7 +42,7 @@ func (c *APIClient) resourceStatus(ctx context.Context, hash string) (string, er
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return "", errors.New("PikPak resource status unavailable")
+		return "", &resourceStatusError{statusCode: res.StatusCode, retryAfter: res.Header.Get("Retry-After")}
 	}
 	var result struct {
 		Status string `json:"status"`
@@ -58,43 +58,59 @@ func (c *APIClient) resourceStatus(ctx context.Context, hash string) (string, er
 	}
 }
 
+type resourceStatusError struct {
+	statusCode int
+	retryAfter string
+}
+
+func (e *resourceStatusError) Error() string {
+	return fmt.Sprintf("PikPak resource status HTTP %d", e.statusCode)
+}
+
 type resourceAvailability struct {
-	cache cache.Cache[string]
-	slots chan struct{}
+	cache   cache.Cache[string]
+	limiter *resourceLimiter
 }
 
 func newResourceAvailability() *resourceAvailability {
 	return &resourceAvailability{
-		cache: cache.NewLRUCache[string](&cache.CacheConfig{Name: "store:pikpak:resourceStatus", MaxSize: 16384, Lifetime: 10 * time.Minute}),
-		slots: make(chan struct{}, resourceLookupWorkers),
+		cache:   cache.NewLRUCache[string](&cache.CacheConfig{Name: "store:pikpak:resourceStatus", MaxSize: 16384, Lifetime: 10 * time.Minute}),
+		limiter: newResourceLimiter(),
 	}
 }
 
-func (a *resourceAvailability) lookup(ctx context.Context, c *APIClient, hash string) bool {
+func (a *resourceAvailability) lookup(ctx context.Context, c *APIClient, hash string) (string, bool) {
 	var status string
 	if a.cache.Get(hash, &status) {
-		return status == "OK"
+		return status, true
 	}
-	select {
-	case a.slots <- struct{}{}:
-		defer func() { <-a.slots }()
-	case <-ctx.Done():
-		return false
+	epoch, ok := a.limiter.acquire(ctx)
+	if !ok {
+		return "", false
 	}
 	if a.cache.Get(hash, &status) {
-		return status == "OK"
+		a.limiter.release(epoch, 0, false, false, 0)
+		return status, true
 	}
+	start := time.Now()
 	status, err := c.resourceStatus(ctx, hash)
+	var retryAfter time.Duration
+	var upstream *resourceStatusError
+	if errors.As(err, &upstream) && upstream.statusCode == http.StatusTooManyRequests {
+		retryAfter = resourceRetryAfter(upstream.retryAfter)
+	}
+	// An expired caller budget is not evidence of provider congestion.
+	measured := ctx.Err() == nil
+	a.limiter.release(epoch, time.Since(start), err == nil, measured, retryAfter)
 	if err != nil {
-		// Transport errors/rate limits are not evidence of a cache miss.
-		return false
+		return "", false
 	}
 	ttl := 45 * time.Second
 	if status == "OK" {
 		ttl = 10 * time.Minute
 	}
 	_ = a.cache.AddWithLifetime(hash, status, ttl)
-	return status == "OK"
+	return status, true
 }
 
 // Preserve existing provider metadata; the public checker only supplements
@@ -107,12 +123,14 @@ func (s *StoreClient) supplementAvailability(ctx context.Context, magnets []core
 	data := &store.CheckMagnetData{Items: make([]store.CheckMagnetDataItem, 0, len(magnets))}
 	seen := make(map[string]bool, len(magnets))
 	var pending []int
+	checked := make([]bool, 0, len(magnets))
 	for _, m := range magnets {
 		if seen[m.Hash] {
 			continue
 		}
 		seen[m.Hash] = true
 		item, ok := byHash[m.Hash]
+		confirmed := item.Status == store.MagnetStatusCached
 		if !ok {
 			item = store.CheckMagnetDataItem{Hash: m.Hash, Magnet: m.Link, Status: store.MagnetStatusUnknown, Files: []store.MagnetFile{}}
 		}
@@ -122,6 +140,7 @@ func (s *StoreClient) supplementAvailability(ctx context.Context, magnets []core
 		if !localOnly && item.Status != store.MagnetStatusCached {
 			var status string
 			if s.availability.cache.Get(m.Hash, &status) {
+				confirmed = true
 				if status == "OK" {
 					item.Status = store.MagnetStatusCached
 				}
@@ -130,10 +149,12 @@ func (s *StoreClient) supplementAvailability(ctx context.Context, magnets []core
 			}
 		}
 		data.Items = append(data.Items, item)
+		checked = append(checked, confirmed)
 	}
 	if len(pending) == 0 {
 		return data
 	}
+	start := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, resourceLookupTimeout)
 	defer cancel()
 	jobs := make(chan int, len(pending))
@@ -148,12 +169,26 @@ func (s *StoreClient) supplementAvailability(ctx context.Context, magnets []core
 				if ctx.Err() != nil {
 					return
 				}
-				if s.availability.lookup(ctx, s.client, data.Items[i].Hash) {
-					data.Items[i].Status = store.MagnetStatusCached
+				if status, ok := s.availability.lookup(ctx, s.client, data.Items[i].Hash); ok {
+					checked[i] = true
+					if status == "OK" {
+						data.Items[i].Status = store.MagnetStatusCached
+					}
 				}
 			}
 		})
 	}
 	wg.Wait()
+	confirmed, cached := 0, 0
+	for i, item := range data.Items {
+		if checked[i] {
+			confirmed++
+		}
+		if item.Status == store.MagnetStatusCached {
+			cached++
+		}
+	}
+	// Keep the existing response contract, but expose incomplete checks separately.
+	log.Info("resource availability", "hash_count", len(data.Items), "checked", confirmed, "cached", cached, "unresolved", len(data.Items)-confirmed, "limit", s.availability.limiter.currentLimit(), "duration", time.Since(start))
 	return data
 }

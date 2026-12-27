@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -312,6 +313,14 @@ func (c APIClient) withCaptchaToken(ctx *Ctx, method, endpoint string) error {
 }
 
 func (c APIClient) withAccessToken(ctx *Ctx) error {
+	user := ctx.GetUser()
+	if user.Username == "" || user.Password == "" {
+		err := core.NewStoreError("invalid PikPak credentials")
+		err.Code = core.ErrorCodeUnauthorized
+		err.StatusCode = http.StatusUnauthorized
+		err.StoreName = "pikpak"
+		return err
+	}
 	deviceId := ctx.GetDeviceId()
 
 	if ctx.auth == nil {
@@ -343,7 +352,6 @@ func (c APIClient) withAccessToken(ctx *Ctx) error {
 		}
 	}
 
-	user := ctx.GetUser()
 	username, password := user.Username, user.Password
 
 	sResponse := &signinData{}

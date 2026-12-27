@@ -114,7 +114,7 @@ type driveIndex struct {
 }
 
 func driveAccountKey(ctx Ctx) string {
-	h := sha256.Sum256([]byte(ctx.APIKey))
+	h := sha256.Sum256([]byte(ctx.credentialKey()))
 	return hex.EncodeToString(h[:])
 }
 

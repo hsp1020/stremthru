@@ -1,6 +1,7 @@
 package pikpak
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"strings"
@@ -86,21 +87,48 @@ type PikpakUser struct {
 	Password string
 }
 
+// parseCredential accepts the historical username:password token and the
+// AIOStreams PikPak credential object. Split legacy credentials only once,
+// preserving colons in passwords. Never reinterpret malformed JSON as legacy.
+func parseCredential(token string) PikpakUser {
+	trimmed := strings.TrimSpace(token)
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, `"`) {
+		var credential struct {
+			Email    string `json:"email"`
+			Password string `json:"password"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &credential); err != nil || credential.Email == "" || credential.Password == "" || strings.Contains(credential.Email, ":") {
+			return PikpakUser{}
+		}
+		return PikpakUser{Username: credential.Email, Password: credential.Password}
+	}
+	if username, password, ok := strings.Cut(token, ":"); ok {
+		return PikpakUser{Username: username, Password: password}
+	}
+	return PikpakUser{}
+}
+
+// Keep all existing account-derived keys on the original credential identity
+// when the same account is presented in JSON. Invalid opaque tokens retain
+// their old distinct cache keys, but cannot be used to authenticate.
+func (ctx Ctx) credentialKey() string {
+	user := parseCredential(ctx.APIKey)
+	if user.Username != "" && user.Password != "" {
+		return user.Username + ":" + user.Password
+	}
+	return ctx.APIKey
+}
+
 func (ctx Ctx) GetDeviceId() string {
 	if ctx.deviceId == "" {
-		ctx.deviceId = getDeviceId(ctx.APIKey)
+		ctx.deviceId = getDeviceId(ctx.credentialKey())
 	}
 	return ctx.deviceId
 }
 
 func (ctx Ctx) GetUser() *PikpakUser {
-	if username, password, ok := strings.Cut(ctx.APIKey, ":"); ok {
-		return &PikpakUser{
-			Username: username,
-			Password: password,
-		}
-	}
-	return &PikpakUser{}
+	user := parseCredential(ctx.APIKey)
+	return &user
 }
 
 func (u PikpakUser) GetDeviceId() string {

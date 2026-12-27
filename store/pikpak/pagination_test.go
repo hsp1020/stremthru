@@ -66,6 +66,7 @@ func fileResponse(r *http.Request, f File) (*http.Response, error) {
 func TestPikPakFolderPagesAndPlayback(t *testing.T) {
 	ctx := Ctx{Ctx: store.Ctx{APIKey: "pagination:test"}}
 	mockAuth(t, ctx)
+	ctx.APIKey = `{"email":"pagination","password":"test"}`
 	hash := strings.Repeat("c", 40)
 	pack := mockFile("pack", "pack", FileKindFolder, hash)
 	first := []File{}
@@ -165,6 +166,7 @@ func TestRepeatedPageTokenFails(t *testing.T) {
 func TestNewCompleteTaskAvoidsTaskListing(t *testing.T) {
 	ctx := Ctx{Ctx: store.Ctx{APIKey: "complete:test"}}
 	mockAuth(t, ctx)
+	ctx.APIKey = `{"email":"complete","password":"test"}`
 	hash := strings.Repeat("e", 40)
 	counts := map[string]int{}
 	s := NewStoreClient(&StoreClientConfig{HTTPClient: &http.Client{Transport: mockTransport(func(r *http.Request) (*http.Response, error) {

@@ -47,6 +47,7 @@ type StoreClient struct {
 	availability     *resourceAvailability
 	freshSaves       cache.Cache[bool]
 	driveIndexes     *driveIndexes
+	apiAdds          *apiAddState
 }
 
 func NewStoreClient(config *StoreClientConfig) *StoreClient {
@@ -73,6 +74,7 @@ func NewStoreClient(config *StoreClientConfig) *StoreClient {
 	c.hashByFileID = cache.NewLRUCache[string](&cache.CacheConfig{Name: "store:pikpak:hashByFileID", Lifetime: 5 * time.Minute, MaxSize: 32768})
 	c.availability = newResourceAvailability()
 	c.driveIndexes = newDriveIndexes()
+	c.apiAdds = newAPIAddState()
 	c.freshSaves = cache.NewLRUCache[bool](&cache.CacheConfig{Name: "store:pikpak:freshSaves", Lifetime: 10 * time.Minute, MaxSize: 32768})
 
 	return c
@@ -242,15 +244,17 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 		return nil, err
 	}
 	ctx := Ctx{Ctx: params.Ctx}
-	timing := store.PlaybackTimingFromContext(ctx.GetContext())
-
-	lookupDone := timing.Stage("drive_lookup")
-	file, err := s.getFileByMagnetHash(ctx, magnet.Hash)
-	lookupDone()
-	if err != nil {
-		return nil, err
+	if params.StoreAPI {
+		work, cancel := context.WithTimeout(ctx.GetContext(), pikPakAPIAddBudget)
+		defer cancel()
+		ctx.Context = work
+		unlock, err := s.apiAdds.lock(work, s.getCacheKey(ctx, magnet.Hash))
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
 	}
-
+	timing := store.PlaybackTimingFromContext(ctx.GetContext())
 	data := &store.AddMagnetData{
 		Hash:    magnet.Hash,
 		Magnet:  magnet.Link,
@@ -260,11 +264,23 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 		Files:   []store.MagnetFile{},
 		AddedAt: time.Now(),
 	}
+	if params.StoreAPI {
+		var pending apiPendingAdd
+		if s.apiAdds.pending.Get(s.getCacheKey(ctx, magnet.Hash), &pending) {
+			return s.resumeAPIAdd(ctx, data, pending)
+		}
+	}
+	lookupDone := timing.Stage("drive_lookup")
+	file, err := s.getFileByMagnetHash(ctx, magnet.Hash)
+	lookupDone()
+	if err != nil {
+		return nil, err
+	}
 
 	if file != nil {
 		data.Id = file.Id
 		mRes, err := s.GetMagnet(&store.GetMagnetParams{Ctx: ctx.Ctx, Id: file.Id})
-		if err == nil && mRes.Hash == magnet.Hash && mRes.Status == store.MagnetStatusDownloaded {
+		if err == nil && mRes.Hash == magnet.Hash && (mRes.Status == store.MagnetStatusDownloaded || (params.StoreAPI && mRes.Id == file.Id)) {
 			data.Name, data.Status, data.Files, data.AddedAt, data.Size = mRes.Name, mRes.Status, mRes.Files, mRes.AddedAt, mRes.Size
 			s.rememberFreshRoot(ctx, magnet.Hash, data.Id)
 			timing.SetSource("drive_existing")
@@ -303,15 +319,26 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 	timing.SetSource("new_save")
 	saveDone := timing.Stage("save_request")
 	start := time.Now()
-	res, err := s.client.AddFile(&AddFileParams{
+	addParams := &AddFileParams{
 		Ctx: ctx,
 		URL: AddFileParamsURL{
 			URL: magnet.RawLink,
 		},
-	})
+	}
+	res, err := s.client.AddFile(addParams)
 	stats.Record(s.Name, "add_torz", time.Since(start), err != nil)
 	saveDone()
 	if err != nil {
+		if params.StoreAPI && addParams.submitted && apiAddDeadline(err) {
+			// The POST may have been accepted without its response reaching us.
+			// Preserve only provider-issued IDs (if any); never repeat blindly.
+			s.rememberAPIAdd(ctx, magnet.Hash, apiPendingAdd{TaskID: res.Data.Task.Id,
+				FileID: res.Data.Task.FileId, Phase: res.Data.Task.Phase})
+			if res.Data.Task.FileId != "" {
+				data.Id = res.Data.Task.FileId
+				return data, nil
+			}
+		}
 		return nil, err
 	}
 
@@ -323,6 +350,9 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 	data.Id = res.Data.Task.FileId
 	s.rememberFreshRoot(ctx, magnet.Hash, data.Id)
 	initial := Task{Id: res.Data.Task.Id, FileId: data.Id, Phase: res.Data.Task.Phase}
+	if params.StoreAPI {
+		return s.finishAPIAdd(ctx, data, initial)
+	}
 	waitDone := timing.Stage("task_wait")
 	task, err := s.waitForTaskComplete(ctx, initial)
 	waitDone()
@@ -587,9 +617,18 @@ func (s *StoreClient) ListMagnets(params *store.ListMagnetsParams) (*store.ListM
 	ctx := Ctx{Ctx: params.Ctx}
 
 	lm := []store.ListMagnetsDataItem{}
+	refreshPending := params.StoreAPI && s.shouldRefreshAPIList(ctx)
+	if refreshPending {
+		unlock, err := s.apiAdds.lock(ctx.GetContext(), s.getCacheKey(ctx, "api-list"))
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
+		refreshPending = s.shouldRefreshAPIList(ctx)
+	}
 
-	if !s.listMagnetsCache.Get(s.getCacheKey(ctx, ""), &lm) {
-		files, err := s.listMyPackFiles(ctx, false)
+	if refreshPending || !s.listMagnetsCache.Get(s.getCacheKey(ctx, ""), &lm) {
+		files, err := s.listMyPackFiles(ctx, refreshPending)
 		if err != nil {
 			return nil, err
 		}
@@ -618,6 +657,9 @@ func (s *StoreClient) ListMagnets(params *store.ListMagnetsParams) (*store.ListM
 			}
 			if f.Phase == FilePhaseComplete {
 				item.Status = store.MagnetStatusDownloaded
+				if refreshPending {
+					s.forgetAPIAdd(ctx, magnet.Hash, f.Id)
+				}
 			}
 			items = append(items, item)
 		}
@@ -628,6 +670,9 @@ func (s *StoreClient) ListMagnets(params *store.ListMagnetsParams) (*store.ListM
 
 		lm = items
 		s.listMagnetsCache.Add(s.getCacheKey(ctx, ""), items)
+		if refreshPending {
+			_ = s.apiAdds.listFresh.Add(s.getCacheKey(ctx, ""), true)
+		}
 	}
 
 	totalItems := len(lm)
@@ -661,6 +706,7 @@ func (s *StoreClient) RemoveMagnet(params *store.RemoveMagnetParams) (*store.Rem
 	}
 
 	s.invalidateFile(ctx, "", params.Id)
+	s.forgetAPIAdd(ctx, "", params.Id)
 	s.markDriveDirty(ctx)
 	if historyErr == nil {
 		s.cleanupCompletedTransfers(ctx, taskIDs)

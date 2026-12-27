@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/MunifTanjim/stremthru/internal/config"
+	"github.com/MunifTanjim/stremthru/internal/logger"
 )
 
 const (
@@ -24,7 +25,7 @@ const (
 	pikPakWaitTTL             = 2 * time.Hour
 	pikPakWaitMinTTL          = 65 * time.Minute
 	pikPakWaitMax             = 75 * time.Second
-	pikPakWaitPoll            = 3 * time.Second
+	pikPakWaitPoll            = 5 * time.Second
 	pikPakWaitEntries         = 4096
 	pikPakWaitAccountEntries  = 64
 	pikPakWaitWorkers         = 8
@@ -34,10 +35,10 @@ const (
 	pikPakWaitTokenRequests   = 4
 )
 
-// This is an experimental Store API-only route. Unset or any value other
-// than true leaves all existing link generation and playback behavior intact.
+// The Store API cold-only wait route defaults on; explicit false restores
+// the immediate downloading notice without touching the other routes.
 func PikPakWaitEnabled() bool {
-	return strings.EqualFold(strings.TrimSpace(os.Getenv("STREMTHRU_PIKPAK_WAIT_URL")), "true")
+	return !strings.EqualFold(strings.TrimSpace(os.Getenv("STREMTHRU_PIKPAK_WAIT_URL")), "false")
 }
 
 type PikPakWaitStatus int
@@ -61,6 +62,7 @@ type pikPakWaitEntry struct {
 	expires                    time.Time
 	retryAfter                 time.Time
 	ready                      bool
+	wakeSent                   bool
 	round                      *pikPakWaitRound
 }
 
@@ -76,6 +78,7 @@ type pikPakWaitRegistry struct {
 	workers, requests                               int
 	now                                             func() time.Time
 	probe                                           func(context.Context, string, int64) bool
+	wake                                            func(context.Context, string)
 	maxWait, poll                                   time.Duration
 }
 
@@ -172,6 +175,9 @@ func (g *pikPakWaitRegistry) issue(account, file, link string) (string, bool) {
 	if e := g.byFile[file]; e != nil && e.account == account && e.expires.Sub(now) >= pikPakWaitMinTTL {
 		// A new Store API readiness sentinel supersedes earlier successful
 		// samples. Keep the same signed URL but require actual bytes again.
+		if e.ready {
+			e.wakeSent = false
+		}
 		e.ready = false
 		return e.token, true
 	}
@@ -237,7 +243,11 @@ func (g *pikPakWaitRegistry) resolve(ctx context.Context, token, rangeHeader str
 		e.round = round
 		g.workers++
 		g.accountWorkers[e.account]++
-		go g.run(workCtx, e, round, pikPakRequestedStart(rangeHeader))
+		shouldWake := g.wake != nil && pikPakColdWakeEnabled() && !e.wakeSent
+		if shouldWake {
+			e.wakeSent = true
+		}
+		go g.run(workCtx, e, round, pikPakRequestedStart(rangeHeader), shouldWake)
 	} else if round.waiters == 0 || round.waiters >= pikPakWaitTokenRequests {
 		g.mu.Unlock()
 		return "", PikPakWaitTimedOut
@@ -276,10 +286,20 @@ func (g *pikPakWaitRegistry) resolve(ctx context.Context, token, rangeHeader str
 	}
 }
 
-func (g *pikPakWaitRegistry) run(ctx context.Context, e *pikPakWaitEntry, round *pikPakWaitRound, start int64) {
+var pikPakWaitLog = logger.Scoped("pikpak:cold-wait")
+
+func (g *pikPakWaitRegistry) run(ctx context.Context, e *pikPakWaitEntry, round *pikPakWaitRound, start int64, shouldWake bool) {
 	defer round.cancel()
+	started := time.Now()
+	attempts := 0
+	if shouldWake {
+		wakeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		g.wake(wakeCtx, e.link)
+		cancel()
+	}
 	ready := false
 	for ctx.Err() == nil {
+		attempts++
 		if g.probe(ctx, e.link, start) {
 			ready = ctx.Err() == nil
 			break
@@ -292,7 +312,6 @@ func (g *pikPakWaitRegistry) run(ctx context.Context, e *pikPakWaitEntry, round 
 		}
 	}
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	round.ready = ready && g.now().Before(e.expires)
 	if round.ready {
 		e.ready = true
@@ -303,6 +322,9 @@ func (g *pikPakWaitRegistry) run(ctx context.Context, e *pikPakWaitEntry, round 
 	g.workers--
 	decrement(g.accountWorkers, e.account)
 	close(round.done)
+	finalReady := round.ready
+	g.mu.Unlock()
+	pikPakWaitLog.Info("PikPak cold wait", "wake_sent", shouldWake, "ready", finalReady, "samples", attempts, "elapsed_ms", time.Since(started).Milliseconds())
 }
 
 func publicPikPakWaitIP(ip netip.Addr) bool {
@@ -359,9 +381,28 @@ var pikPakWaitHTTP = &http.Client{
 	Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
-var pikPakWait = newPikPakWaitRegistry(func(ctx context.Context, link string, start int64) bool {
-	return probePikPakReadiness(ctx, pikPakWaitHTTP, link, start, func(string, int, pikPakProbeResult) {}, 1) == pikPakReadinessReady
-})
+// The cheap one-byte probe gates the existing full head/tail safety check.
+// No media is proxied; the original URL is returned only after validation.
+func probePikPakWaitReady(ctx context.Context, client *http.Client, link string, start int64) bool {
+	sampleCtx, cancel := context.WithTimeout(ctx, time.Second)
+	p := readPikPakCDNRange(sampleCtx, client, link, start, start)
+	cancel()
+	if p.outcome != "ok" || p.bytesRead != 1 {
+		return false
+	}
+	return probePikPakReadiness(ctx, client, link, start, func(string, int, pikPakProbeResult) {}, 1) == pikPakReadinessReady
+}
+
+var pikPakWait = func() *pikPakWaitRegistry {
+	g := newPikPakWaitRegistry(func(ctx context.Context, link string, start int64) bool {
+		return probePikPakWaitReady(ctx, pikPakWaitHTTP, link, start)
+	})
+	g.wake = func(ctx context.Context, link string) {
+		status, result := coldWake(ctx, pikPakWaitHTTP, link)
+		pikPakWaitLog.Info("PikPak cold wake", "http_status", status, "result", result)
+	}
+	return g
+}()
 
 func pikPakWaitBase() *url.URL {
 	u := config.BaseURL

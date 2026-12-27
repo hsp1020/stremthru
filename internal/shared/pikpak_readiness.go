@@ -28,8 +28,20 @@ func PlaybackStatusVideoTTL(name store.StoreName, videoName string) time.Duratio
 
 var ErrPikPakMediaNotReady = errors.New("PikPak media data not yet available")
 
+// A confirmed archive/advertised-empty partial response may issue a wait
+// capability. Generic busy or incomplete cases still use the old notice.
+var ErrPikPakColdMediaNotReady = fmt.Errorf("PikPak cold media: %w", ErrPikPakMediaNotReady)
+
+func pikPakNotReady(cold bool) error {
+	if cold {
+		return ErrPikPakColdMediaNotReady
+	}
+	return ErrPikPakMediaNotReady
+}
+
 type pikPakReadinessState struct {
 	ready      bool
+	cold       bool
 	retryAfter time.Time
 }
 
@@ -49,6 +61,9 @@ func newPikPakReadinessGate() *pikPakReadinessGate {
 var pikPakReadiness = newPikPakReadinessGate()
 
 func pikPakReadinessKey(account, lockedLink string) string {
+	if _, fileKey, ok := pikPakColdIdentity(account, lockedLink); ok {
+		return fileKey
+	}
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(account+"\x00"+lockedLink)))
 }
 
@@ -108,7 +123,7 @@ func (g *pikPakReadinessGate) check(ctx context.Context, client *http.Client, ac
 		return nil
 	}
 	if found && time.Now().Before(state.retryAfter) {
-		return ErrPikPakMediaNotReady
+		return pikPakNotReady(state.cold)
 	}
 	u, err := url.Parse(link)
 	if err != nil || !validPikPakProbeURL(u) {
@@ -125,7 +140,7 @@ func (g *pikPakReadinessGate) check(ctx context.Context, client *http.Client, ac
 			return nil, nil
 		}
 		if known && time.Now().Before(current.retryAfter) {
-			return nil, ErrPikPakMediaNotReady
+			return nil, pikPakNotReady(current.cold)
 		}
 		select {
 		case g.slots <- struct{}{}:
@@ -139,25 +154,24 @@ func (g *pikPakReadinessGate) check(ctx context.Context, client *http.Client, ac
 		}
 		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		var observation pikPakColdObservation
+		cold := known && current.cold
 		observeReport := func(sample string, attempt int, p pikPakProbeResult) {
-			if observation.at.IsZero() && pikPakColdEvidence(p) {
-				observation = pikPakColdObservation{at: time.Now(), probe: p}
+			evidence := pikPakColdEvidence(p)
+			if !evidence && (p.status == http.StatusUnauthorized || p.status == http.StatusForbidden) {
+				// An unrecognized authorization failure is not a cold wake candidate,
+				// even when an earlier URL for this file was confirmed cold.
+				cold = false
+			} else {
+				cold = cold || evidence
 			}
 			report(sample, attempt, p)
-		}
-		startExperiment := func() {
-			if !observation.at.IsZero() && !PikPakWaitEnabled() {
-				pikPakColdExperiment.start(client, account, lockedLink, link, observation)
-			}
 		}
 		firstResult := probePikPakReadiness(probeCtx, client, link, first, observeReport, 1)
 		if firstResult == pikPakReadinessReady {
 			g.states.AddWithLifetime(key, pikPakReadinessState{ready: true}, 3*time.Hour)
 			return nil, nil
 		}
-		if firstResult != pikPakReadinessIncomplete && !known {
-			startExperiment()
+		if firstResult != pikPakReadinessIncomplete && !known && !cold {
 			return nil, nil
 		}
 		select {
@@ -168,9 +182,8 @@ func (g *pikPakReadinessGate) check(ctx context.Context, client *http.Client, ac
 			g.states.AddWithLifetime(key, pikPakReadinessState{ready: true}, 3*time.Hour)
 			return nil, nil
 		}
-		startExperiment()
-		g.states.Add(key, pikPakReadinessState{retryAfter: time.Now().Add(PikPakReadinessNoticeTTL)})
-		return nil, ErrPikPakMediaNotReady
+		g.states.Add(key, pikPakReadinessState{cold: cold, retryAfter: time.Now().Add(PikPakReadinessNoticeTTL)})
+		return nil, pikPakNotReady(cold)
 	})
 	select {
 	case r := <-result:

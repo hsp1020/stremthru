@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/MunifTanjim/stremthru/internal/buddy"
 	"github.com/MunifTanjim/stremthru/internal/config"
@@ -24,6 +25,48 @@ import (
 )
 
 var addMagnetMultipartMaxMemory = util.ToBytes("512KB")
+
+// The AIOStreams StremThru SDK uses 30s for add and 10s for other
+// operations. Leave room for HTTP transport and our response envelope.
+const (
+	pikPakStoreAddBudget  = 25 * time.Second
+	pikPakStoreReadBudget = 8 * time.Second
+)
+
+func pikPakStoreBudget(r *http.Request, ctx *storecontext.Context, budget time.Duration) (*http.Request, context.CancelFunc) {
+	if ctx.Store.GetName() != store.StoreNamePikPak {
+		return r, func() {}
+	}
+	deadline := time.Now().Add(budget)
+	if rc := server.GetReqCtxFromContext(r.Context()); rc != nil && !rc.StartTime.IsZero() {
+		if started := rc.StartTime.Add(budget); started.Before(deadline) {
+			deadline = started
+		}
+	}
+	work, cancel := context.WithDeadline(r.Context(), deadline)
+	return r.WithContext(work), cancel
+}
+
+func pikPakStoreHasTrackBudget(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+	return ctx.Err() == nil && (!ok || time.Until(deadline) > time.Second)
+}
+
+func pikPakStoreTimeout(ctx *storecontext.Context, err error) error {
+	if ctx.Store.GetName() != store.StoreNamePikPak || !errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) {
+		return err
+	}
+	// A definite HTTP upstream error (e.g. 401/429) retains its original
+	// protocol meaning, even if reading its body took too long.
+	var upstream server.StremThruError
+	if errors.As(err, &upstream) && upstream.GetStatusCode() >= 400 && upstream.GetStatusCode() != http.StatusRequestTimeout {
+		return err
+	}
+	return &server.LegacyError{Type: server.LegacyErrorTypeStore, Code: "TIMEOUT",
+		Msg: "PikPak operation timed out", StatusCode: http.StatusRequestTimeout,
+		StoreName: string(store.StoreNamePikPak)}
+}
 
 func getUser(ctx *storecontext.Context) (*store.User, error) {
 	params := &store.GetUserParams{}
@@ -190,6 +233,10 @@ func listMagnets(ctx *storecontext.Context, r *http.Request) (*store.ListMagnets
 		ClientIP: ctx.ClientIP,
 	}
 	params.APIKey = ctx.StoreAuthToken
+	if ctx.Store.GetName() == store.StoreNamePikPak {
+		params.Context = r.Context()
+		params.StoreAPI = true
+	}
 	data, err := ctx.Store.ListMagnets(params)
 
 	if err == nil {
@@ -209,12 +256,18 @@ func handleStoreMagnetsList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := storecontext.Get(r)
+	r, cancel := pikPakStoreBudget(r, ctx, pikPakStoreReadBudget)
+	defer cancel()
 	data, err := listMagnets(ctx, r)
-	SendResponse(w, r, 200, data, err)
+	SendResponse(w, r, 200, data, pikPakStoreTimeout(ctx, err))
 }
 
-func addMagnet(ctx *storecontext.Context, magnet string, torrent *multipart.FileHeader) (*store.AddMagnetData, error) {
+func addMagnet(r *http.Request, ctx *storecontext.Context, magnet string, torrent *multipart.FileHeader) (*store.AddMagnetData, error) {
 	params := &store.AddMagnetParams{}
+	if ctx.Store.GetName() == store.StoreNamePikPak {
+		params.Context = r.Context()
+		params.StoreAPI = true
+	}
 	ctx.BindPlaybackTiming(&params.Ctx)
 	params.APIKey = ctx.StoreAuthToken
 	params.Magnet = magnet
@@ -229,7 +282,9 @@ func addMagnet(ctx *storecontext.Context, magnet string, torrent *multipart.File
 		}
 	}
 	data, err := ctx.Store.AddMagnet(params)
-	torz.TrackAddMagnet(ctx, magnet, data, err)
+	if ctx.Store.GetName() != store.StoreNamePikPak || pikPakStoreHasTrackBudget(r.Context()) {
+		torz.TrackAddMagnet(ctx, magnet, data, err)
+	}
 	return data, err
 }
 
@@ -242,6 +297,8 @@ func handleStoreMagnetAdd(w http.ResponseWriter, r *http.Request) {
 	log := server.GetReqCtx(r).Log
 
 	ctx := storecontext.Get(r)
+	r, cancel := pikPakStoreBudget(r, ctx, pikPakStoreAddBudget)
+	defer cancel()
 	defer shared.BeginPikPakPlayback(r, ctx, "api_add_magnet")()
 	var data *store.AddMagnetData
 	var err error
@@ -262,20 +319,26 @@ func handleStoreMagnetAdd(w http.ResponseWriter, r *http.Request) {
 		ctx := storecontext.Get(r)
 
 		if payload.Magnet != "" {
-			data, err = addMagnet(ctx, payload.Magnet, nil)
+			data, err = addMagnet(r, ctx, payload.Magnet, nil)
 		} else if payload.Torrent != "" {
-			magnet, fileHeader, fetchErr := shared.FetchTorrentFile(payload.Torrent, &shared.FetchTorrentFileOptions{
-				SkipCache: true,
-				Log:       log,
-			})
+			opts := &shared.FetchTorrentFileOptions{SkipCache: true, Log: log}
+			if ctx.Store.GetName() == store.StoreNamePikPak {
+				opts.Context = r.Context()
+				opts.Unshared = true
+			}
+			magnet, fileHeader, fetchErr := shared.FetchTorrentFile(payload.Torrent, opts)
 			if fetchErr != nil {
+				if mapped, ok := pikPakStoreTimeout(ctx, fetchErr).(*server.LegacyError); ok && mapped.Code == "TIMEOUT" {
+					SendError(w, r, mapped)
+					return
+				}
 				shared.ErrorBadRequest(r, "unable to fetch torrent file").WithCause(fetchErr).Send(w, r)
 				return
 			}
 			if magnet != "" {
-				data, err = addMagnet(ctx, magnet, nil)
+				data, err = addMagnet(r, ctx, magnet, nil)
 			} else {
-				data, err = addMagnet(ctx, "", fileHeader)
+				data, err = addMagnet(r, ctx, "", fileHeader)
 			}
 		}
 
@@ -301,7 +364,7 @@ func handleStoreMagnetAdd(w http.ResponseWriter, r *http.Request) {
 		}
 
 		ctx := storecontext.Get(r)
-		data, err = addMagnet(ctx, "", fileHeader)
+		data, err = addMagnet(r, ctx, "", fileHeader)
 
 	default:
 		shared.ErrorUnsupportedMediaType(r).Send(w, r)
@@ -315,7 +378,7 @@ func handleStoreMagnetAdd(w http.ResponseWriter, r *http.Request) {
 			data.Files = []store.MagnetFile{}
 		}
 	}
-	SendResponse(w, r, 201, data, err)
+	SendResponse(w, r, 201, data, pikPakStoreTimeout(ctx, err))
 }
 
 func handleStoreMagnets(w http.ResponseWriter, r *http.Request) {
@@ -332,8 +395,11 @@ func handleStoreMagnets(w http.ResponseWriter, r *http.Request) {
 	shared.ErrorMethodNotAllowed(r).Send(w, r)
 }
 
-func getMagnet(ctx *storecontext.Context, magnetId string) (*store.GetMagnetData, error) {
+func getMagnet(r *http.Request, ctx *storecontext.Context, magnetId string) (*store.GetMagnetData, error) {
 	params := &store.GetMagnetParams{}
+	if ctx.Store.GetName() == store.StoreNamePikPak {
+		params.Context = r.Context()
+	}
 	ctx.BindPlaybackTiming(&params.Ctx)
 	params.APIKey = ctx.StoreAuthToken
 	params.Id = magnetId
@@ -341,7 +407,7 @@ func getMagnet(ctx *storecontext.Context, magnetId string) (*store.GetMagnetData
 		params.ClientIP = ctx.ClientIP
 	}
 	data, err := ctx.Store.GetMagnet(params)
-	if err == nil {
+	if err == nil && (ctx.Store.GetName() != store.StoreNamePikPak || pikPakStoreHasTrackBudget(r.Context())) {
 		buddy.TrackMagnet(ctx.Store, data.Hash, data.Name, data.Size, data.Private, data.Files, "", data.Status != store.MagnetStatusDownloaded, ctx.StoreAuthToken)
 	}
 	return data, err
@@ -360,13 +426,15 @@ func handleStoreMagnetGet(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := storecontext.Get(r)
+	r, cancel := pikPakStoreBudget(r, ctx, pikPakStoreReadBudget)
+	defer cancel()
 	defer shared.BeginPikPakPlayback(r, ctx, "api_get_magnet")()
-	data, err := getMagnet(ctx, magnetId)
+	data, err := getMagnet(r, ctx, magnetId)
 	if err == nil && data != nil {
 		ctx.PlaybackTiming.SetOutcome("magnet_" + string(data.Status))
 		data.Hash = strings.ToLower(data.Hash)
 	}
-	SendResponse(w, r, 200, data, err)
+	SendResponse(w, r, 200, data, pikPakStoreTimeout(ctx, err))
 }
 
 func removeMagnet(ctx *storecontext.Context, magnetId string) (*store.RemoveMagnetData, error) {
@@ -412,7 +480,7 @@ type GenerateLinkPayload struct {
 }
 
 func tryPikPakWaitLink(ctx *storecontext.Context, lockedLink string, data *store.GenerateLinkData, err error) *store.GenerateLinkData {
-	if ctx.Store.GetName() != store.StoreNamePikPak || !errors.Is(err, shared.ErrPikPakMediaNotReady) || data == nil {
+	if ctx.Store.GetName() != store.StoreNamePikPak || !errors.Is(err, shared.ErrPikPakColdMediaNotReady) || data == nil {
 		return nil
 	}
 	if waitURL, ok := shared.IssuePikPakWaitURL(ctx.StoreAuthToken, lockedLink, data.Link); ok {
@@ -435,6 +503,8 @@ func handleStoreLinkGenerate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := storecontext.Get(r)
+	r, cancel := pikPakStoreBudget(r, ctx, pikPakStoreReadBudget)
+	defer cancel()
 	defer shared.BeginPikPakPlayback(r, ctx, "api_generate_link")()
 	link, err := shared.GenerateStoreAPIStremThruLink(r, ctx, payload.Link, "")
 	waitIssued := false
@@ -461,7 +531,7 @@ func handleStoreLinkGenerate(w http.ResponseWriter, r *http.Request) {
 		ctx.PlaybackTiming.SetOutcome("link_ready")
 		go torz.TryQueueMediaInfoProbe(ctx, payload.Link, link)
 	}
-	SendResponse(w, r, 200, link, err)
+	SendResponse(w, r, 200, link, pikPakStoreTimeout(ctx, err))
 }
 
 type contentProxyConnection struct {

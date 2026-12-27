@@ -409,6 +409,7 @@ type AddFileParamsURL struct {
 
 type AddFileParams struct {
 	Ctx
+	submitted  bool             `json:"-"`
 	Kind       FileKind         `json:"kind"`
 	URL        AddFileParamsURL `json:"url"`
 	UploadType string           `json:"upload_type"`
@@ -440,7 +441,10 @@ func (c APIClient) AddFile(params *AddFileParams) (APIResponse[AddFileData], err
 	}
 
 	params.JSON = params
-
+	if err := params.GetContext().Err(); err != nil {
+		return newAPIResponse(nil, *response), err
+	}
+	params.submitted = true
 	res, err := c.DriveRequest("POST", "/drive/v1/files", params, response)
 	return newAPIResponse(res, *response), err
 }

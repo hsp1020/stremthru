@@ -32,8 +32,8 @@ func TestPikPakWaitLinkConversion(t *testing.T) {
 		err        error
 		want       bool
 	}{
-		{"off", "", store.StoreNamePikPak, shared.ErrPikPakMediaNotReady, false},
-		{"on", "true", store.StoreNamePikPak, shared.ErrPikPakMediaNotReady, true},
+		{"off", "false", store.StoreNamePikPak, shared.ErrPikPakColdMediaNotReady, false}, {"default on", "", store.StoreNamePikPak, shared.ErrPikPakColdMediaNotReady, true},
+		{"on", "true", store.StoreNamePikPak, shared.ErrPikPakColdMediaNotReady, true}, {"generic busy", "true", store.StoreNamePikPak, shared.ErrPikPakMediaNotReady, false},
 		{"unrelated failure", "true", store.StoreNamePikPak, errors.New("failed"), false},
 		{"success", "true", store.StoreNamePikPak, nil, false},
 		{"other provider", "true", store.StoreNameRealDebrid, shared.ErrPikPakMediaNotReady, false},
@@ -76,7 +76,7 @@ func TestPikPakWaitEndpoint(t *testing.T) {
 		{"timed out", "GET", "", "true", shared.PikPakWaitTimedOut, 307, notice, true},
 		{"expired", "GET", "", "true", shared.PikPakWaitInvalid, 404, "", true},
 		{"canceled", "GET", "", "true", shared.PikPakWaitCanceled, 408, "", true},
-		{"disabled", "GET", "", "", shared.PikPakWaitReady, 404, "", false},
+		{"disabled", "GET", "", "false", shared.PikPakWaitReady, 404, "", false},
 		{"method", "POST", "", "true", shared.PikPakWaitReady, 405, "", false},
 		{"external URL parameter", "GET", "?url=https://127.0.0.1/private", "true", shared.PikPakWaitReady, 404, "", false},
 	} {
@@ -108,12 +108,12 @@ func TestPikPakWaitEndpoint(t *testing.T) {
 			}
 		})
 	}
-	t.Setenv("STREMTHRU_PIKPAK_WAIT_URL", "")
+	t.Setenv("STREMTHRU_PIKPAK_WAIT_URL", "false")
 	mux := http.NewServeMux()
 	AddStoreEndpoints(mux)
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://trusted.example.invalid/v0/store/_/pikpak-wait/"+token, nil))
 	if w.Code != http.StatusNotFound {
-		t.Fatal("default-off endpoint enabled")
+		t.Fatal("explicit-off endpoint enabled")
 	}
 }

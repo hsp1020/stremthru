@@ -258,17 +258,20 @@ func IsTransientPikPakPlaybackError(name store.StoreName, err error) bool {
 }
 
 func GenerateStremThruLink(r *http.Request, ctx *storecontext.Context, link string, filename string) (*store.GenerateLinkData, error) {
-	return generateStremThruLink(r, ctx, link, filename, false)
+	return generateStremThruLink(r, ctx, link, filename, false, false)
 }
 
 // Only the direct Store API can transform the existing readiness sentinel into
 // an opaque wait URL. Stremio Addon and other callers preserve their old result.
 func GenerateStoreAPIStremThruLink(r *http.Request, ctx *storecontext.Context, link string, filename string) (*store.GenerateLinkData, error) {
-	return generateStremThruLink(r, ctx, link, filename, PikPakWaitEnabled())
+	return generateStremThruLink(r, ctx, link, filename, PikPakWaitEnabled(), true)
 }
 
-func generateStremThruLink(r *http.Request, ctx *storecontext.Context, link string, filename string, allowWait bool) (*store.GenerateLinkData, error) {
+func generateStremThruLink(r *http.Request, ctx *storecontext.Context, link string, filename string, allowWait, storeAPI bool) (*store.GenerateLinkData, error) {
 	params := &store.GenerateLinkParams{}
+	if storeAPI && ctx.Store.GetName() == store.StoreNamePikPak {
+		params.Context = r.Context()
+	}
 	ctx.BindPlaybackTiming(&params.Ctx)
 	params.APIKey = ctx.StoreAuthToken
 	params.Link = link
@@ -283,7 +286,7 @@ func generateStremThruLink(r *http.Request, ctx *storecontext.Context, link stri
 
 	if ctx.PlaybackTiming != nil && ctx.Store.GetName() == store.StoreNamePikPak && !config.StoreContentProxy.IsEnabled(string(store.StoreNamePikPak)) {
 		if err := checkPikPakPlaybackReady(r, ctx, link, data); err != nil {
-			if allowWait && errors.Is(err, ErrPikPakMediaNotReady) {
+			if allowWait && errors.Is(err, ErrPikPakColdMediaNotReady) {
 				return data, err
 			}
 			return nil, err

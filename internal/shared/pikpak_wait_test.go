@@ -100,11 +100,12 @@ func TestPikPakWaitSecurityAndOptIn(t *testing.T) {
 	pikPakWait = waitFixtureRegistry(func(context.Context, string, int64) bool { return true })
 	account, locked := "fixture@example.invalid:fixture-secret", coldFixtureLink("root", "file")
 	t.Setenv("STREMTHRU_PIKPAK_WAIT_URL", "")
-	if PikPakWaitEnabled() {
-		t.Fatal("default enabled")
+	if !PikPakWaitEnabled() {
+		t.Fatal("default should be on")
 	}
+	t.Setenv("STREMTHRU_PIKPAK_WAIT_URL", "false")
 	if _, ok := IssuePikPakWaitURL(account, locked, waitFixtureURL); ok {
-		t.Fatal("default-off mint")
+		t.Fatal("explicit-off mint")
 	}
 	t.Setenv("STREMTHRU_PIKPAK_WAIT_URL", "true")
 	if !PikPakWaitEnabled() {
@@ -271,7 +272,7 @@ func TestPikPakWaitStoreAPIOnly(t *testing.T) {
 	for _, tc := range []struct {
 		name, flag       string
 		direct, wantData bool
-	}{{"off", "", true, false}, {"on Store", "true", true, true}, {"on addon", "true", false, false}} {
+	}{{"off", "false", true, false}, {"default on Store", "", true, true}, {"on Store", "true", true, true}, {"on addon", "true", false, false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("STREMTHRU_PIKPAK_WAIT_URL", tc.flag)
 			pikPakReadiness = newPikPakReadinessGate()

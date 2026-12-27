@@ -1,6 +1,7 @@
 package pikpak
 
 import (
+	"context"
 	"crypto/md5"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -42,6 +43,7 @@ func (ct *CaptchaToken) inject(c APIClient, ctx *Ctx, method, endpoint string) e
 	}
 	log.Info("refreshing captcha")
 	params := c.getInitCaptchaParams(action)
+	params.Context = ctx.GetContext()
 	params.DeviceId = deviceId
 	params.Meta.Timestamp = getTimestamp()
 	params.Meta.CaptchaSign = calculateCaptchaSign(params.DeviceId, params.Meta.Timestamp)
@@ -290,7 +292,7 @@ type signinParams struct {
 	Ctx
 }
 
-func (c APIClient) getCaptchaTokenForLogin(username string, deviceId string) (APIResponse[initCaptchaData], error) {
+func (c APIClient) getCaptchaTokenForLogin(ctx context.Context, username string, deviceId string) (APIResponse[initCaptchaData], error) {
 	captchaParams := c.getInitCaptchaParams(getCaptchaAction("POST", UserAPIBaseURL.JoinPath("/v1/auth/signin").String()))
 	if ok, _ := regexp.MatchString(`\w+([-+.]\w+)*@\w+([-.]\w+)*\.\w+([-.]\w+)*`, username); ok {
 		captchaParams.Meta.Email = username
@@ -300,6 +302,7 @@ func (c APIClient) getCaptchaTokenForLogin(username string, deviceId string) (AP
 		captchaParams.Meta.UserName = username
 	}
 	captchaParams.DeviceId = deviceId
+	captchaParams.Context = ctx
 	return c.initCaptcha(captchaParams)
 }
 
@@ -313,6 +316,9 @@ func (c APIClient) withCaptchaToken(ctx *Ctx, method, endpoint string) error {
 }
 
 func (c APIClient) withAccessToken(ctx *Ctx) error {
+	if err := ctx.GetContext().Err(); err != nil {
+		return err
+	}
 	user := ctx.GetUser()
 	if user.Username == "" || user.Password == "" {
 		err := core.NewStoreError("invalid PikPak credentials")
@@ -335,6 +341,9 @@ func (c APIClient) withAccessToken(ctx *Ctx) error {
 		shouldTryToLogin := false
 		if ctx.auth.IsExpiring() {
 			if err := c.refreshAuthToken(ctx); err != nil {
+				if ctx.GetContext().Err() != nil {
+					return err
+				}
 				log.Error("failed to refresh access token", "device_id", deviceId, "error", err)
 				if uerr, ok := err.(*core.UpstreamError); ok {
 					if rerr, ok := uerr.UpstreamCause.(*ResponseContainer); ok {
@@ -356,7 +365,7 @@ func (c APIClient) withAccessToken(ctx *Ctx) error {
 
 	sResponse := &signinData{}
 
-	captchaRes, err := c.getCaptchaTokenForLogin(username, deviceId)
+	captchaRes, err := c.getCaptchaTokenForLogin(ctx.GetContext(), username, deviceId)
 	if err != nil {
 		return err
 	}

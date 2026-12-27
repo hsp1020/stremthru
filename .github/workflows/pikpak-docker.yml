@@ -37,7 +37,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Verify PikPak
-        run: go test --tags "sqlite_fts5,sqlite_stat4" -v ./store/pikpak
+        run: go test --tags "sqlite_fts5,sqlite_stat4" -v ./store/pikpak ./internal/shared
       - name: Restore dashboard build
         id: dash-cache
         uses: actions/cache@v4
@@ -59,6 +59,22 @@ jobs:
       - run: pnpm run dash:build
         if: steps.dash-cache.outputs.cache-hit != 'true'
       - uses: docker/setup-buildx-action@v3
+        id: setup-buildx
+      - name: Restore persistent Go build cache
+        id: go-build-cache
+        uses: actions/cache@v4
+        with:
+          path: .buildkit-go-cache
+          key: pikpak-go-build-v1-${{ runner.arch }}-${{ hashFiles('Dockerfile', 'go.mod', 'go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            pikpak-go-build-v1-${{ runner.arch }}-${{ hashFiles('Dockerfile', 'go.mod', 'go.sum') }}-
+      - name: Inject and extract Go compile cache
+        uses: reproducible-containers/buildkit-cache-dance@5422eac04292c961a382e0f584ea0f03ad9da723 # v3.4.0
+        with:
+          builder: ${{ steps.setup-buildx.outputs.name }}
+          cache-map: '{".buildkit-go-cache":"/root/.cache/go-build"}'
+          scratch-dir: .buildkit-go-scratch
+          skip-extraction: ${{ steps.go-build-cache.outputs.cache-hit }}
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io

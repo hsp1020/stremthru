@@ -28,7 +28,7 @@ func TestPikPakPlaybackRedirectClassification(t *testing.T) {
 		{"https://example.invalid/media?secret=redacted", "media_redirect"},
 		{"invalid", "invalid_redirect"},
 	} {
-		MarkPikPakRedirect(ctx, test.link, true)
+		MarkPikPakRedirect(r, ctx, test.link, true)
 		m := map[string]any{}
 		fields := ctx.PlaybackTiming.Fields()
 		for i := 0; i < len(fields); i += 2 {

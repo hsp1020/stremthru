@@ -84,7 +84,7 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 
 	stremLink := ""
 	if stremLinkCache.Get(cacheKey, &stremLink) {
-		shared.MarkPikPakRedirect(&ctx.Context, stremLink, true)
+		shared.MarkPikPakRedirect(r, &ctx.Context, stremLink, true)
 		log.Debug("redirecting to cached stream link")
 		http.Redirect(w, r, stremLink, http.StatusFound)
 		return
@@ -238,7 +238,7 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	shared.MarkPikPakRedirect(&ctx.Context, strem.link, false)
+	shared.MarkPikPakRedirect(r, &ctx.Context, strem.link, false)
 	log.Debug("redirecting to stream link")
 	http.Redirect(w, r, strem.link, http.StatusFound)
 }

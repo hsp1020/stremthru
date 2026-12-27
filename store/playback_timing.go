@@ -58,6 +58,12 @@ func (t *PlaybackTiming) SetSource(source string) {
 	}
 }
 
+func (t *PlaybackTiming) Source() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.source
+}
+
 func (t *PlaybackTiming) SetOutcome(outcome string) {
 	if t != nil {
 		t.mu.Lock()

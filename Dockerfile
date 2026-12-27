@@ -26,7 +26,8 @@ COPY apps/dash/.output/public/ ./internal/dash/fs/
 
 ENV CGO_ENABLED=1
 ENV XX_GO_PREFER_C_COMPILER=zig
-RUN xx-go build --tags 'sqlite_fts5,sqlite_stat4' -ldflags='-s -w -linkmode external' -o stremthru
+ENV GOCACHE=/root/.cache/go-build
+RUN --mount=type=cache,target=/root/.cache/go-build xx-go build --tags 'sqlite_fts5,sqlite_stat4' -ldflags='-s -w -linkmode external' -o stremthru
 RUN xx-verify stremthru
 
 FROM alpine

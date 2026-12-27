@@ -100,16 +100,17 @@ func parseDriveCursor(token string) (time.Time, error) {
 }
 
 type driveIndex struct {
-	authDenied          atomic.Bool
-	refreshMu           sync.Mutex // only one network walk/account, readers use mu
-	mu                  sync.RWMutex
-	records             map[string]driveRecord
-	children            map[string]map[string]struct{}
-	cursor              string
-	fullAt, lastAttempt time.Time
-	lastErr             error
-	revision            uint64
-	dirty, forceFull    atomic.Bool
+	authDenied                atomic.Bool
+	refreshMu                 sync.Mutex // only one network walk/account, readers use mu
+	mu                        sync.RWMutex
+	records                   map[string]driveRecord
+	children                  map[string]map[string]struct{}
+	cursor                    string
+	fullAt, lastAttempt       time.Time
+	lastIncrementalSuccessLog time.Time
+	lastErr                   error
+	revision                  uint64
+	dirty, forceFull          atomic.Bool
 }
 
 func driveAccountKey(ctx Ctx) string {
@@ -178,6 +179,53 @@ type drivePage struct {
 	cursor  string
 }
 
+type driveSyncFailure struct {
+	reason string
+	page   int
+	cause  error
+}
+
+func (e *driveSyncFailure) Error() string { return "PikPak drive synchronization: " + e.reason }
+func (e *driveSyncFailure) Unwrap() error { return e.cause }
+
+func driveSyncFail(reason string, page int, cause error) error {
+	return &driveSyncFailure{reason: reason, page: page, cause: cause}
+}
+
+// Only report bounded, known diagnostics, never raw API payloads, identifiers,
+// paths, cursors, names, or credential-bearing error messages.
+func driveSyncErrorFields(err error) []any {
+	reason := "unknown_error"
+	page := 0
+	var failure *driveSyncFailure
+	if errors.As(err, &failure) {
+		reason = failure.reason
+		page = failure.page
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		reason = "upstream_timeout"
+	}
+	if errors.Is(err, context.Canceled) {
+		reason = "upstream_canceled"
+	}
+	fields := []any{"reason", reason, "page", page}
+	var e core.StremThruError
+	if errors.As(err, &e) {
+		if status := e.GetStatusCode(); status >= 100 && status <= 599 {
+			fields = append(fields, "upstream_status", status)
+		}
+		if detail := e.GetError(); detail != nil {
+			switch detail.Code {
+			case core.ErrorCodeBadRequest, core.ErrorCodeUnauthorized, core.ErrorCodeForbidden, core.ErrorCodeNotFound, core.ErrorCodeTooManyRequests, core.ErrorCodeBadGateway, core.ErrorCodeServiceUnavailable, core.ErrorCodeInternalServerError, core.ErrorCodeStoreLimitExceeded:
+				fields = append(fields, "upstream_code", string(detail.Code))
+			default:
+				fields = append(fields, "upstream_code", "UNKNOWN")
+			}
+		}
+	}
+	return fields
+}
+
 func (s *StoreClient) collectDriveChanges(ctx Ctx, cursor string) (drivePage, error) {
 	out := drivePage{records: map[string]driveRecord{}}
 	token := driveResumeToken(cursor)
@@ -186,7 +234,7 @@ func (s *StoreClient) collectDriveChanges(ctx Ctx, cursor string) (drivePage, er
 		var e error
 		start, e = time.Parse(time.RFC3339Nano, cursor)
 		if e != nil {
-			return out, errors.New("PikPak invalid stored sync time")
+			return out, driveSyncFail("stored_sync_time_invalid", 0, nil)
 		}
 		lower = start
 	}
@@ -198,27 +246,32 @@ func (s *StoreClient) collectDriveChanges(ctx Ctx, cursor string) (drivePage, er
 	for page := 0; page < driveMaxPages; page++ {
 		res, e := s.client.ListFiles(&ListFilesParams{Ctx: ctx, ParentId: "*", Limit: 500, PageToken: token})
 		if e != nil {
-			return out, e
+			return out, driveSyncFail("upstream_request", page+1, e)
 		}
 		for _, f := range res.Data.Files {
 			r := driveRecordFromFile(f)
 			if r.ID == "" {
-				return out, errors.New("PikPak missing file identity in sync")
+				return out, driveSyncFail("file_identity_missing", page+1, nil)
 			}
-			if !start.IsZero() && !r.ModifiedAt.IsZero() && r.ModifiedAt.Before(start) {
-				return out, errors.New("PikPak incremental cursor rewound")
-			}
+			// The whole-tree cursor is the server's internal sort key.
+			// Visible file modified_time may be before that key even for the
+			// inclusive boundary record (observed difference: 2 ms).
+			// Validate server cursor/sync_time below; compare rows only to
+			// prior versions of the *same* file ID.
 			if old, ok := out.records[r.ID]; !ok || !r.ModifiedAt.Before(old.ModifiedAt) {
 				out.records[r.ID] = r
 			}
 			if len(out.records) > driveMaxRecords {
-				return out, errors.New("PikPak drive index limit exceeded")
+				return out, driveSyncFail("record_limit", page+1, nil)
 			}
 		}
 		if res.Data.SyncTime != "" {
 			t, e := time.Parse(time.RFC3339Nano, res.Data.SyncTime)
-			if e != nil || (!lower.IsZero() && t.Before(lower)) {
-				return out, errors.New("PikPak sync time rewound or invalid")
+			if e != nil {
+				return out, driveSyncFail("sync_time_invalid", page+1, nil)
+			}
+			if !lower.IsZero() && t.Before(lower) {
+				return out, driveSyncFail("sync_time_rewound", page+1, nil)
 			}
 			lower = t
 		}
@@ -227,25 +280,35 @@ func (s *StoreClient) collectDriveChanges(ctx Ctx, cursor string) (drivePage, er
 			// Only the final page is the actual high-water mark. Never
 			// silently reuse an intermediate page's or local clock's time.
 			if res.Data.SyncTime == "" {
-				return out, errors.New("PikPak final sync time missing")
+				// Empty incremental response means no changes. Keep the
+				// precise previous key; a nonempty/full walk without a final
+				// key is still unverified and must not publish.
+				if cursor != "" && page == 0 && len(out.records) == 0 {
+					out.cursor = cursor
+					return out, nil
+				}
+				return out, driveSyncFail("final_sync_time_missing", page+1, nil)
 			}
 			out.cursor = res.Data.SyncTime
 			return out, nil
 		}
 		_, body, _ := strings.Cut(next, ".")
 		if seen[next] || seenData[body] {
-			return out, errors.New("PikPak repeated sync page token")
+			return out, driveSyncFail("page_token_repeated", page+1, nil)
 		}
 		t, e := parseDriveCursor(next)
-		if e != nil || (!lower.IsZero() && t.Before(lower)) {
-			return out, errors.New("PikPak invalid or rewound page token")
+		if e != nil {
+			return out, driveSyncFail("page_token_invalid", page+1, nil)
+		}
+		if !lower.IsZero() && t.Before(lower) {
+			return out, driveSyncFail("page_token_rewound", page+1, nil)
 		}
 		lower = t
 		seen[next] = true
 		seenData[body] = true
 		token = next
 	}
-	return out, errors.New("PikPak drive page limit exceeded")
+	return out, driveSyncFail("page_limit", driveMaxPages, nil)
 }
 
 func (idx *driveIndex) put(r driveRecord) {
@@ -306,6 +369,7 @@ func (s *StoreClient) refreshDrive(ctx Ctx) (*driveIndex, error) {
 	ctx.Context = deadline
 	start := time.Now()
 	delta, err := s.collectDriveChanges(ctx, cursor)
+	previouslyFailed := idx.lastErr != nil
 	idx.lastAttempt = time.Now()
 	idx.lastErr = err
 	idx.authDenied.Store(driveAuthFailure(err))
@@ -313,7 +377,8 @@ func (s *StoreClient) refreshDrive(ctx Ctx) (*driveIndex, error) {
 		if force {
 			idx.forceFull.Store(true)
 		}
-		log.Warn("PikPak drive synchronization failed", "full", full, "duration_ms", time.Since(start).Milliseconds(), "retaining_last_good", ready)
+		fields := []any{"full", full, "duration_ms", time.Since(start).Milliseconds(), "retaining_last_good", ready && !driveAuthFailure(err)}
+		log.Warn("PikPak drive synchronization failed", append(fields, driveSyncErrorFields(err)...)...)
 		if ready && !driveAuthFailure(err) {
 			return idx, nil
 		}
@@ -344,7 +409,9 @@ func (s *StoreClient) refreshDrive(ctx Ctx) (*driveIndex, error) {
 		}
 		if len(idx.records)+additions > driveMaxRecords {
 			idx.mu.Unlock()
-			idx.lastErr = errors.New("PikPak drive index limit exceeded")
+			idx.lastErr = driveSyncFail("record_limit", 0, nil)
+			fields := []any{"full", full, "duration_ms", time.Since(start).Milliseconds(), "retaining_last_good", true}
+			log.Warn("PikPak drive synchronization failed", append(fields, driveSyncErrorFields(idx.lastErr)...)...)
 			return idx, nil
 		}
 		for _, r := range delta.records {
@@ -378,7 +445,17 @@ func (s *StoreClient) refreshDrive(ctx Ctx) (*driveIndex, error) {
 			}
 		}
 	}
-	log.Debug("PikPak drive synchronization complete", "full", full, "rows", len(delta.records), "changed", changed, "total", total, "duration_ms", time.Since(start).Milliseconds())
+	fields := []any{"full", full, "rows", len(delta.records), "changed", changed, "total", total, "duration_ms", time.Since(start).Milliseconds()}
+	// INFO for useful changes/recovery, plus a bounded heartbeat during
+	// repeated no-op requests. No per-file logs.
+	if full || changed > 0 || previouslyFailed || time.Since(idx.lastIncrementalSuccessLog) >= time.Minute {
+		log.Info("PikPak drive synchronization complete", fields...)
+		if !full {
+			idx.lastIncrementalSuccessLog = time.Now()
+		}
+	} else {
+		log.Debug("PikPak drive synchronization complete", fields...)
+	}
 	return idx, nil
 }
 

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MunifTanjim/stremthru/core"
 	"github.com/MunifTanjim/stremthru/store"
 )
 
@@ -249,5 +250,163 @@ func TestDriveIndexAccountIsolationAndConcurrentRefresh(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatal("ownership validation polled drive")
+	}
+}
+
+// Production PikPak uses its own whole-tree sort key, not the visible file
+// modified_time. A successful fresh full scan returned .184; its inclusive
+// boundary row returned raw modified_time and user_modified_time .182.
+func TestDriveIndexInclusiveServerSortKeyOffset(t *testing.T) {
+	const boundary = "2026-12-27T18:36:08.184+08:00"
+	const visible = "2026-12-27T18:36:08.182+08:00"
+	const nextKey = "2026-12-27T18:36:09.100+08:00"
+	const finalKey = "2026-12-27T18:36:09.200+08:00"
+
+	ctx := Ctx{Ctx: store.Ctx{APIKey: "drive-sort-key:test"}}
+	mockAuth(t, ctx)
+	folder := syncFile("folder", "", "Movies", FileKindFolder, "2026-12-27T18:34:00+08:00")
+	boundaryRow := syncFile("trashed", "", "Test Folder", FileKindFolder, visible)
+	boundaryRow.UserModifiedTime = visible
+	boundaryRow.Trashed = true
+	oldFile := syncFile("file", "folder", "Old.mkv", FileKindFile, "2026-12-27T18:35:00+08:00")
+	calls := 0
+	s := NewStoreClient(&StoreClientConfig{HTTPClient: &http.Client{Transport: mockTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		q := r.URL.Query()
+		if q.Get("parent_id") != "*" || q.Get("filters") != "" {
+			t.Fatalf("wrong whole-tree request")
+		}
+		token := q.Get("page_token")
+		switch calls {
+		case 1:
+			if token != "" {
+				t.Fatal("full scan token")
+			}
+			return syncResponse(r, []File{folder, boundaryRow, oldFile}, "", boundary)
+		case 2, 3:
+			if token != driveResumeToken(boundary) {
+				t.Fatal("resume key changed")
+			}
+			return syncResponse(r, []File{boundaryRow}, "", boundary)
+		case 4:
+			if token != driveResumeToken(boundary) {
+				t.Fatal("resume key changed before delta")
+			}
+			// Real multi-page incremental had 400 rows on first page.
+			files := []File{boundaryRow}
+			for i := 0; i < 399; i++ {
+				files = append(files, syncFile(fmt.Sprintf("new-%d", i), "folder", fmt.Sprintf("New %d.mkv", i), FileKindFile, "2026-12-27T18:36:09.098+08:00"))
+			}
+			return syncResponse(r, files, syncTokenForTest(nextKey, "last"), nextKey)
+		case 5:
+			if token != syncTokenForTest(nextKey, "last") {
+				t.Fatal("next page key changed")
+			}
+			renamed := oldFile
+			renamed.Name = "Renamed.mkv"
+			renamed.ModifiedTime = "2026-12-27T18:36:09.198+08:00"
+			return syncResponse(r, []File{renamed}, "", finalKey)
+		case 6:
+			if token != driveResumeToken(finalKey) {
+				t.Fatal("final server key not preserved")
+			}
+			return syncResponse(r, []File{}, "", "")
+		case 7:
+			if token != driveResumeToken(finalKey) {
+				t.Fatal("empty response lost high-water mark")
+			}
+			return syncResponse(r, []File{}, "", boundary)
+		default:
+			t.Fatalf("unexpected call %d", calls)
+			return nil, nil
+		}
+	})}})
+	roots, err := s.DriveFolders(ctx.Ctx)
+	if err != nil || len(roots) != 1 || roots[0].ID != "folder" {
+		t.Fatalf("full failed: %v %v", roots, err)
+	}
+	_, rev, err := s.DriveCatalog(ctx.Ctx, "folder", false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := s.driveIndexes.get(driveAccountKey(ctx), false)
+	kick := func() { idx.refreshMu.Lock(); idx.lastAttempt = time.Time{}; idx.refreshMu.Unlock() }
+	for i := 0; i < 2; i++ {
+		kick()
+		items, newRev, err := s.DriveCatalog(ctx.Ctx, "folder", false, rev)
+		if err != nil || idx.lastErr != nil || items != nil || newRev != rev || idx.cursor != boundary {
+			t.Fatalf("inclusive unchanged rejected: %v last=%v items=%d rev=%d cursor=%s", err, idx.lastErr, len(items), newRev, idx.cursor)
+		}
+	}
+	kick()
+	items, newRev, err := s.DriveCatalog(ctx.Ctx, "folder", false, rev)
+	if err != nil || idx.lastErr != nil || len(items) != 400 || newRev == rev || idx.cursor != finalKey {
+		t.Fatalf("incremental changes failed: %v last=%v count=%d", err, idx.lastErr, len(items))
+	}
+	found := false
+	for _, item := range items {
+		if item.ID == "file" && item.Name == "Renamed.mkv" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("renamed item not updated")
+	}
+	kick()
+	items, sameRev, err := s.DriveCatalog(ctx.Ctx, "folder", false, newRev)
+	if err != nil || idx.lastErr != nil || items != nil || sameRev != newRev || idx.cursor != finalKey {
+		t.Fatal("empty unchanged delta failed")
+	}
+	kick()
+	items, sameRev, err = s.DriveCatalog(ctx.Ctx, "folder", false, newRev)
+	var fail *driveSyncFailure
+	if err != nil || !errors.As(idx.lastErr, &fail) || fail.reason != "sync_time_rewound" || idx.cursor != finalKey || sameRev != newRev || items != nil {
+		t.Fatalf("genuine rewind accepted/last good lost: %v", idx.lastErr)
+	}
+}
+
+func TestDriveSyncSafeFailureDiagnostics(t *testing.T) {
+	upstream := core.NewStoreError("secret payload: token=private-credential, filename=private-file")
+	upstream.StatusCode = http.StatusUnauthorized
+	upstream.Code = core.ErrorCodeUnauthorized
+	err := driveSyncFail("upstream_request", 2, upstream)
+	out := fmt.Sprint(driveSyncErrorFields(err))
+	if !strings.Contains(out, "upstream_request") || !strings.Contains(out, "401") || !strings.Contains(out, "UNAUTHORIZED") || !strings.Contains(out, "page 2") {
+		t.Fatalf("missing structured diagnostic: %s", out)
+	}
+	if strings.Contains(out, "private") || strings.Contains(err.Error(), "private") {
+		t.Fatal("raw secret payload exposed")
+	}
+	if !driveAuthFailure(err) {
+		t.Fatal("wrapped auth error lost")
+	}
+}
+
+func TestDriveSyncCursorFailureReasons(t *testing.T) {
+	const cursor = "2026-12-27T18:36:08.184+08:00"
+	const newer = "2026-12-27T18:36:09.184+08:00"
+	const old = "2026-12-27T18:36:08.182+08:00"
+	ctx := Ctx{Ctx: store.Ctx{APIKey: "drive-cursor-validation:test"}}
+	mockAuth(t, ctx)
+	for _, tc := range []struct {
+		name, stamp, next string
+		files             []File
+		want              string
+	}{
+		{"missing nonempty high-water", "", "", []File{syncFile("f", "", "f.mkv", FileKindFile, newer)}, "final_sync_time_missing"},
+		{"rewound sync", old, "", nil, "sync_time_rewound"},
+		{"invalid sync", "bad", "", nil, "sync_time_invalid"},
+		{"rewound page token", cursor, syncTokenForTest(old, "f"), nil, "page_token_rewound"},
+		{"invalid page token", cursor, "bad", nil, "page_token_invalid"},
+		{"repeated page token", cursor, driveResumeToken(cursor), nil, "page_token_repeated"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewStoreClient(&StoreClientConfig{HTTPClient: &http.Client{Transport: mockTransport(func(r *http.Request) (*http.Response, error) { return syncResponse(r, tc.files, tc.next, tc.stamp) })}})
+			delta, err := s.collectDriveChanges(ctx, cursor)
+			var fail *driveSyncFailure
+			if !errors.As(err, &fail) || fail.reason != tc.want || fail.page != 1 || delta.cursor != "" {
+				t.Fatalf("wrong failure: %v delta cursor=%q", err, delta.cursor)
+			}
+		})
 	}
 }

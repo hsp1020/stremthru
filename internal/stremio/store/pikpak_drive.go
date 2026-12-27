@@ -49,7 +49,7 @@ func addPikPakFolderCatalogs(r *http.Request, s store.Store, token, code string,
 	for _, folder := range folders {
 		folderCode := code + "-folder-" + hex.EncodeToString([]byte(folder.ID))
 		catalog := getManifestCatalog(folderCode, hide)
-		catalog.Name = folder.Name + "-PP"
+		catalog.Name = folder.Name + " PP"
 		*catalogs = append(*catalogs, catalog)
 		*prefixes = append(*prefixes, getIdPrefix(folderCode))
 	}

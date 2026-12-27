@@ -121,7 +121,7 @@ func TestPikPakFolderHTTPRoutes(t *testing.T) {
 	}
 	var manifest stremio.Manifest
 	read(run(prefix+"/manifest.json", false), &manifest)
-	if len(manifest.Catalogs) != 3 || manifest.Catalogs[0].Id != "st:store:pp" || manifest.Catalogs[1].Id != "st:store:pp-webdl" || manifest.Catalogs[2].Name != "Movies-PP" {
+	if len(manifest.Catalogs) != 3 || manifest.Catalogs[0].Id != "st:store:pp" || manifest.Catalogs[1].Id != "st:store:pp-webdl" || manifest.Catalogs[2].Name != "Movies PP" {
 		t.Fatalf("manifest catalogs %+v", manifest.Catalogs)
 	}
 	id := manifest.Catalogs[2].Id
@@ -135,7 +135,7 @@ func TestPikPakFolderHTTPRoutes(t *testing.T) {
 	}
 	fake.folders[0].Name = "Renamed"
 	read(run(prefix+"/manifest.json", false), &manifest)
-	if manifest.Catalogs[2].Id != id || manifest.Catalogs[2].Name != "Renamed-PP" {
+	if manifest.Catalogs[2].Id != id || manifest.Catalogs[2].Name != "Renamed PP" {
 		t.Fatal("rename changed stable ID")
 	}
 	var catalog stremio.CatalogHandlerResponse

@@ -24,7 +24,18 @@ if ! gh auth status --hostname github.com >/dev/null 2>&1; then
 fi
 [[ "$(gh api "repos/$repo" --jq '.permissions.admin')" == true ]] || { echo "GitHub CLI must be authenticated as the repository administrator."; exit 1; }
 gh workflow view "$workflow" --repo "$repo" >/dev/null
-gh variable set STREMTHRU_AUTO_DEPLOY --repo "$repo" --body false
+# Use the stable REST API: older Ubuntu GitHub CLI builds lack "gh variable".
+set_auto_deploy() {
+    local value="$1" name=STREMTHRU_AUTO_DEPLOY
+    local endpoint="repos/$repo/actions/variables"
+    if gh api "$endpoint/$name" >/dev/null 2>&1; then
+        gh api --method PATCH "$endpoint/$name" -f name="$name" -f value="$value" >/dev/null
+    else
+        gh api --method POST "$endpoint" -f name="$name" -f value="$value" >/dev/null
+    fi
+    [[ "$(gh api "$endpoint/$name" --jq '.value')" == "$value" ]]
+}
+set_auto_deploy false
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -117,14 +128,21 @@ verification="setup-$(date +%s)-$$"
 gh workflow run "$workflow" --repo "$repo" --ref main -f verification="$verification"
 run_id=""
 for _ in {1..20}; do
-    run_id="$(gh run list --repo "$repo" --workflow "$workflow" --event workflow_dispatch --branch main --limit 20 --json databaseId,displayTitle --jq ".[] | select(.displayTitle == \"VPS deployment $verification\") | .databaseId" | head -n1)"
+    run_id="$(gh api "repos/$repo/actions/workflows/$workflow/runs?event=workflow_dispatch&branch=main&per_page=20" --jq ".workflow_runs[] | select(.display_title == \"VPS deployment $verification\") | .id" | head -n1)"
     [[ -z "$run_id" ]] || break
     sleep 3
 done
 [[ -n "$run_id" ]] || { echo "Could not locate setup verification. Automatic deploy remains disabled; cron unchanged."; exit 1; }
-gh run watch "$run_id" --repo "$repo" --exit-status
-[[ "$(gh run view "$run_id" --repo "$repo" --json jobs --jq '.jobs[] | select(.name=="deploy") | .conclusion')" == success ]] || { echo "SSH deployment was not verified; automatic deploy remains disabled."; exit 1; }
-gh variable set STREMTHRU_AUTO_DEPLOY --repo "$repo" --body true
+echo "Verification: https://github.com/$repo/actions/runs/$run_id"
+conclusion=""
+for _ in {1..120}; do
+    conclusion="$(gh api "repos/$repo/actions/runs/$run_id" --jq '.conclusion // empty')"
+    [[ -z "$conclusion" ]] || break
+    sleep 5
+done
+[[ "$conclusion" == success ]] || { echo "Setup verification failed or timed out; cron unchanged, automatic deploy disabled."; exit 1; }
+[[ "$(gh api "repos/$repo/actions/runs/$run_id/jobs" --jq '.jobs[] | select(.name=="deploy") | .conclusion')" == success ]] || { echo "SSH deployment was not verified; automatic deploy remains disabled."; exit 1; }
+set_auto_deploy true
 # Only after confirmed SSH deployment, remove stremthru from the user's known
 # Watchtower cron line, keeping aiostreams2 and everything else unchanged.
 python3 - <<'PY'

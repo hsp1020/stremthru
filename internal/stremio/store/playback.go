@@ -67,6 +67,9 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cacheKey := strings.Join([]string{ctx.ClientIP, idr.getStoreCode(), ctx.StoreAuthToken, url}, ":")
+	if idr.getStoreCode() == string(store.StoreCodePikPak) && !config.StoreContentProxy.IsEnabled(string(store.StoreNamePikPak)) {
+		cacheKey += ":pikpak-direct"
+	}
 
 	stremLink := ""
 	if stremLinkCache.Get(cacheKey, &stremLink) {

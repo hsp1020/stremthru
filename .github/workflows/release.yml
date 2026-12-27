@@ -9,6 +9,7 @@ permissions:
 
 jobs:
   release:
+    if: github.repository == 'MunifTanjim/stremthru'
     name: release
     runs-on: ubuntu-latest
     steps:

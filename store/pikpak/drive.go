@@ -472,3 +472,25 @@ func (c APIClient) Trash(params *TrashParams) (APIResponse[TrashData], error) {
 	res, err := c.DriveRequest("POST", "/drive/v1/files:batchTrash", params, response)
 	return newAPIResponse(res, *response), err
 }
+
+type GetTaskParams struct {
+	Ctx
+	TaskId string
+}
+
+type GetTaskData struct {
+	ResponseContainer
+	Task
+}
+
+func (c APIClient) GetTask(params *GetTaskParams) (APIResponse[GetTaskData], error) {
+	response := &GetTaskData{}
+	if err := c.withAccessToken(&params.Ctx); err != nil {
+		return newAPIResponse(nil, *response), err
+	}
+	if err := c.withCaptchaToken(&params.Ctx, "", ""); err != nil {
+		return newAPIResponse(nil, *response), err
+	}
+	res, err := c.DriveRequest("GET", "/drive/v1/tasks/"+url.PathEscape(params.TaskId), params, response)
+	return newAPIResponse(res, *response), err
+}

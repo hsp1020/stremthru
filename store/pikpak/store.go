@@ -1,6 +1,7 @@
 package pikpak
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"path"
@@ -40,6 +41,10 @@ type StoreClient struct {
 	client           *APIClient
 	listMagnetsCache cache.Cache[[]store.ListMagnetsDataItem]
 	listFilesCache   cache.Cache[[]File]
+	myPackIDCache    cache.Cache[string]
+	fileIDByHash     cache.Cache[string]
+	hashByFileID     cache.Cache[string]
+	availability     *resourceAvailability
 }
 
 func NewStoreClient(config *StoreClientConfig) *StoreClient {
@@ -61,6 +66,11 @@ func NewStoreClient(config *StoreClientConfig) *StoreClient {
 		Lifetime: 5 * time.Minute,
 	})
 
+	c.myPackIDCache = cache.NewLRUCache[string](&cache.CacheConfig{Name: "store:pikpak:myPackID", Lifetime: 10 * time.Minute})
+	c.fileIDByHash = cache.NewLRUCache[string](&cache.CacheConfig{Name: "store:pikpak:fileIDByHash", Lifetime: 5 * time.Minute, MaxSize: 32768})
+	c.hashByFileID = cache.NewLRUCache[string](&cache.CacheConfig{Name: "store:pikpak:hashByFileID", Lifetime: 5 * time.Minute, MaxSize: 32768})
+	c.availability = newResourceAvailability()
+
 	return c
 }
 
@@ -73,73 +83,146 @@ func (s *StoreClient) GetName() store.StoreName {
 }
 
 func (s *StoreClient) getRecentTask(ctx Ctx, taskId string) (*Task, error) {
-	res, err := s.client.ListTasks(&ListTasksParams{
-		Ctx:   ctx,
-		Limit: 200,
-		Filters: map[string]map[string]any{
-			"phase": {
-				"in": FilePhaseRunning + "," + FilePhaseError + "," + FilePhaseComplete,
-			},
-		},
+	res, err := s.client.GetTask(&GetTaskParams{Ctx: ctx, TaskId: taskId})
+	if err == nil && res.Data.Id == taskId {
+		return &res.Data.Task, nil
+	}
+	// Compatibility fallback when the per-task endpoint is not available.
+	if err != nil {
+		var upstream *core.UpstreamError
+		if !errors.As(err, &upstream) || (upstream.StatusCode != http.StatusNotFound && upstream.StatusCode != http.StatusMethodNotAllowed) {
+			return nil, err
+		}
+	}
+	resList, err := s.client.ListTasks(&ListTasksParams{
+		Ctx: ctx, Limit: 200,
+		Filters: map[string]map[string]any{"phase": {"in": FilePhaseRunning + "," + FilePhaseError + "," + FilePhaseComplete}},
 	})
 	if err != nil {
 		return nil, err
 	}
-	for i := range res.Data.Tasks {
-		t := &res.Data.Tasks[i]
-		if t.Id == taskId {
+	for i := range resList.Data.Tasks {
+		if t := &resList.Data.Tasks[i]; t.Id == taskId {
 			return t, nil
 		}
 	}
-	error := core.NewStoreError("task not found: " + string(taskId))
-	error.StoreName = string(s.GetName())
-	return nil, error
+	return nil, core.NewStoreError("PikPak task not found")
 }
 
-func (s *StoreClient) waitForTaskComplete(ctx Ctx, taskId string, maxRetry int, retryInterval time.Duration) (*Task, error) {
-	t, err := s.getRecentTask(ctx, taskId)
-	if err != nil {
-		return nil, err
+func (s *StoreClient) waitForTaskComplete(ctx Ctx, initial Task) (*Task, error) {
+	t := &initial
+	if t.Phase == FilePhaseComplete || t.Phase == FilePhaseError || t.Id == "" {
+		return t, nil
 	}
-	retry := 0
-	for (t.Phase != FilePhaseComplete && t.Phase != FilePhaseError) && retry < maxRetry {
-		time.Sleep(retryInterval)
+	deadline, cancel := context.WithTimeout(ctx.GetContext(), 15*time.Second)
+	defer cancel()
+	ctx.Context = deadline
+	delay := 350 * time.Millisecond
+	for {
+		timer := time.NewTimer(delay)
+		select {
+		case <-deadline.Done():
+			timer.Stop()
+			return t, deadline.Err()
+		case <-timer.C:
+		}
 		task, err := s.getRecentTask(ctx, t.Id)
 		if err != nil {
 			return t, err
 		}
 		t = task
-		retry++
+		if t.Phase == FilePhaseComplete || t.Phase == FilePhaseError {
+			return t, nil
+		}
+		delay = min(delay*2, 5*time.Second)
 	}
-	if t.Phase != FilePhaseComplete {
-		error := core.NewStoreError("task failed to reach phase: " + string(FilePhaseComplete))
-		error.StoreName = string(s.GetName())
-		return t, error
+}
+
+func (s *StoreClient) rememberFile(ctx Ctx, hash, id string) {
+	if hash == "" || id == "" {
+		return
 	}
-	return t, nil
+	_ = s.fileIDByHash.Add(s.getCacheKey(ctx, hash), id)
+	_ = s.hashByFileID.Add(s.getCacheKey(ctx, id), hash)
+}
+
+func (s *StoreClient) invalidateFile(ctx Ctx, hash, id string) {
+	if hash == "" {
+		s.hashByFileID.Get(s.getCacheKey(ctx, id), &hash)
+	}
+	if hash != "" {
+		var currentID string
+		if s.fileIDByHash.Get(s.getCacheKey(ctx, hash), &currentID) && currentID == id {
+			s.fileIDByHash.Remove(s.getCacheKey(ctx, hash))
+		}
+	}
+	s.hashByFileID.Remove(s.getCacheKey(ctx, id))
+	s.listMagnetsCache.Remove(s.getCacheKey(ctx, ""))
+	s.listFilesCache.Remove(s.getCacheKey(ctx, ""))
+}
+
+// Traverse every page. A repeated token is an upstream failure, not a partial
+// successful result. The same code serves root, My Pack and nested folders.
+func (s *StoreClient) listAllFiles(ctx Ctx, parentID string) ([]File, error) {
+	files := []File{}
+	seen := map[string]bool{}
+	pageToken := ""
+	for {
+		res, err := s.client.ListFiles(&ListFilesParams{
+			Ctx: ctx, ParentId: parentID, Limit: 500, PageToken: pageToken,
+			Filters: map[string]map[string]any{"trashed": {"eq": false}, "phase": {"eq": FilePhaseComplete}},
+		})
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, res.Data.Files...)
+		pageToken = res.Data.NextPageToken
+		if pageToken == "" {
+			return files, nil
+		}
+		if seen[pageToken] {
+			return nil, errors.New("PikPak repeated file pagination token")
+		}
+		seen[pageToken] = true
+	}
+}
+
+func (s *StoreClient) listMyPackFiles(ctx Ctx, force bool) ([]File, error) {
+	key := s.getCacheKey(ctx, "")
+	var files []File
+	if !force && s.listFilesCache.Get(key, &files) {
+		return files, nil
+	}
+	folder, err := s.getMyPackFolder(ctx)
+	if err != nil {
+		return nil, err
+	}
+	files, err = s.listAllFiles(ctx, folder.Id)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range files {
+		if m, err := core.ParseMagnetLink(f.Params.URL); err == nil && strings.HasPrefix(f.Params.URL, "magnet:") {
+			s.rememberFile(ctx, m.Hash, f.Id)
+		}
+	}
+	_ = s.listFilesCache.Add(key, files)
+	return files, nil
 }
 
 func (s *StoreClient) getFileByMagnetHash(ctx Ctx, hash string) (*File, error) {
-	myPackFolder, err := s.getMyPackFolder(ctx)
+	var id string
+	if s.fileIDByHash.Get(s.getCacheKey(ctx, hash), &id) {
+		return &File{Id: id}, nil
+	}
+	// Refresh on an index miss so externally added files are not duplicated.
+	files, err := s.listMyPackFiles(ctx, true)
 	if err != nil {
 		return nil, err
 	}
-
-	res, err := s.client.ListFiles(&ListFilesParams{
-		Ctx:      ctx,
-		Limit:    500,
-		ParentId: myPackFolder.Id,
-		Filters: map[string]map[string]any{
-			"trashed": {"eq": false},
-			"phase":   {"eq": FilePhaseComplete},
-		},
-	})
-	if err != nil {
-		return nil, err
-	}
-	for i := range res.Data.Files {
-		f := &res.Data.Files[i]
-		if strings.Contains(f.Params.URL, hash) {
+	for i := range files {
+		f := &files[i]
+		if m, err := core.ParseMagnetLink(f.Params.URL); err == nil && strings.HasPrefix(f.Params.URL, "magnet:") && m.Hash == hash {
 			return f, nil
 		}
 	}
@@ -174,19 +257,35 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 
 	if file != nil {
 		data.Id = file.Id
-
-		mRes, err := s.GetMagnet(&store.GetMagnetParams{
-			Ctx: ctx.Ctx,
-			Id:  data.Id,
-		})
-		if err != nil {
-			return nil, err
+		mRes, err := s.GetMagnet(&store.GetMagnetParams{Ctx: ctx.Ctx, Id: file.Id})
+		if err == nil && mRes.Hash == magnet.Hash && mRes.Status == store.MagnetStatusDownloaded {
+			data.Name, data.Status, data.Files, data.AddedAt, data.Size = mRes.Name, mRes.Status, mRes.Files, mRes.AddedAt, mRes.Size
+			return data, nil
 		}
-		data.Name = mRes.Name
-		data.Status = mRes.Status
-		data.Files = mRes.Files
-		data.AddedAt = mRes.AddedAt
-		return data, nil
+		if err != nil {
+			var upstream core.StremThruError
+			if !errors.As(err, &upstream) || (upstream.GetStatusCode() != http.StatusNotFound && upstream.GetError().Code != core.ErrorCodeNotFound) {
+				return nil, err
+			}
+		}
+		s.invalidateFile(ctx, magnet.Hash, file.Id)
+		// Recheck the live listing before registering a replacement.
+		var lookupErr error
+		file, lookupErr = s.getFileByMagnetHash(ctx, magnet.Hash)
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		if file != nil {
+			mRes, err = s.GetMagnet(&store.GetMagnetParams{Ctx: ctx.Ctx, Id: file.Id})
+			if err != nil {
+				return nil, err
+			}
+			if mRes.Hash == magnet.Hash {
+				data.Id, data.Name, data.Status, data.Files, data.AddedAt, data.Size = file.Id, mRes.Name, mRes.Status, mRes.Files, mRes.AddedAt, mRes.Size
+				return data, nil
+			}
+			return nil, errors.New("PikPak file hash mismatch")
+		}
 	}
 
 	start := time.Now()
@@ -202,24 +301,23 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 	}
 
 	s.listMagnetsCache.Remove(s.getCacheKey(ctx, ""))
+	s.listFilesCache.Remove(s.getCacheKey(ctx, ""))
 
 	data.Id = res.Data.Task.FileId
-	if task, err := s.waitForTaskComplete(ctx, res.Data.Task.Id, 3, 5*time.Second); task != nil {
-		if err != nil {
+	initial := Task{Id: res.Data.Task.Id, FileId: data.Id, Phase: res.Data.Task.Phase}
+	if task, err := s.waitForTaskComplete(ctx, initial); task != nil {
+		if task.FileId != "" {
+			data.Id = task.FileId
+		}
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
 			log.Error("error waiting for task complete", "error", err)
 		}
-		if task.Phase == FilePhaseComplete {
-			mRes, err := s.GetMagnet(&store.GetMagnetParams{
-				Ctx: ctx.Ctx,
-				Id:  data.Id,
-			})
+		if task.Phase == FilePhaseComplete && data.Id != "" {
+			mRes, err := s.GetMagnet(&store.GetMagnetParams{Ctx: ctx.Ctx, Id: data.Id})
 			if err != nil {
 				return nil, err
 			}
-			data.Name = mRes.Name
-			data.Status = mRes.Status
-			data.Files = mRes.Files
-			data.AddedAt = mRes.AddedAt
+			data.Name, data.Status, data.Files, data.AddedAt, data.Size = mRes.Name, mRes.Status, mRes.Files, mRes.AddedAt, mRes.Size
 		} else if task.Phase == FilePhaseError {
 			data.Status = store.MagnetStatusFailed
 		}
@@ -229,19 +327,21 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 
 func (s *StoreClient) CheckMagnet(params *store.CheckMagnetParams) (*store.CheckMagnetData, error) {
 	hashes := []string{}
+	magnets := []core.MagnetLink{}
 	for _, m := range params.Magnets {
 		magnet, err := core.ParseMagnetLink(m)
 		if err != nil {
 			return nil, err
 		}
 		hashes = append(hashes, magnet.Hash)
+		magnets = append(magnets, magnet)
 	}
 
-	data, err := buddy.CheckMagnet(s, hashes, params.GetAPIKey(s.client.apiKey), params.ClientIP, params.SId, true)
+	data, err := buddy.CheckMagnet(s, hashes, params.GetAPIKey(s.client.apiKey), params.ClientIP, params.SId, !params.LocalOnly)
 	if err != nil {
 		return nil, err
 	}
-	return data, nil
+	return s.supplementAvailability(params.GetContext(), magnets, data, params.LocalOnly), nil
 }
 
 type LockedFileLink string
@@ -309,21 +409,13 @@ func (c *StoreClient) listFilesFlat(ctx Ctx, folderId string, result []store.Mag
 		result = []store.MagnetFile{}
 	}
 
-	params := &ListFilesParams{
-		Ctx:      ctx,
-		ParentId: folderId,
-		Filters: map[string]map[string]any{
-			"trashed": {"eq": false},
-			"phase":   {"eq": FilePhaseComplete},
-		},
-	}
-	lfRes, err := c.client.ListFiles(params)
+	files, err := c.listAllFiles(ctx, folderId)
 	if err != nil {
 		return nil, err
 	}
 
 	source := string(c.GetName().Code())
-	for _, f := range lfRes.Data.Files {
+	for _, f := range files {
 		file := &store.MagnetFile{
 			Idx:    -1, // order is non-deterministic
 			Link:   LockedFileLink("").create(rootFolderId, f.Id),
@@ -361,6 +453,12 @@ func (s *StoreClient) GetMagnet(params *store.GetMagnetParams) (*store.GetMagnet
 	if err != nil {
 		return nil, err
 	}
+	if res.Data.Trashed {
+		e := core.NewStoreError("PikPak file is trashed")
+		e.StatusCode = http.StatusNotFound
+		e.Code = core.ErrorCodeNotFound
+		return nil, e
+	}
 	magnet, err := core.ParseMagnetLink(res.Data.Params.URL)
 	if err != nil {
 		return nil, err
@@ -380,6 +478,7 @@ func (s *StoreClient) GetMagnet(params *store.GetMagnetParams) (*store.GetMagnet
 	}
 	if res.Data.Phase == FilePhaseComplete {
 		data.Status = store.MagnetStatusDownloaded
+		s.rememberFile(ctx, data.Hash, data.Id)
 		if res.Data.Kind == FileKindFolder {
 			files, err := s.listFilesFlat(ctx, data.Id, nil, nil, data.Id)
 			if err != nil {
@@ -431,26 +530,23 @@ func (s *StoreClient) GetUser(params *store.GetUserParams) (*store.User, error) 
 }
 
 func (s *StoreClient) getMyPackFolder(ctx Ctx) (*File, error) {
-	start := time.Now()
-	res, err := s.client.ListFiles(&ListFilesParams{
-		Ctx: ctx,
-		Filters: map[string]map[string]any{
-			"trashed": {"eq": false},
-			"phase":   {"eq": FilePhaseComplete},
-		},
-	})
-	stats.Record(s.Name, "list_files", time.Since(start), err != nil)
+	key := s.getCacheKey(ctx, "")
+	var id string
+	if s.myPackIDCache.Get(key, &id) {
+		return &File{Id: id}, nil
+	}
+	files, err := s.listAllFiles(ctx, "")
 	if err != nil {
 		return nil, err
 	}
-	for i := range res.Data.Files {
-		f := &res.Data.Files[i]
-		if f.Name == "My Pack" {
+	for i := range files {
+		f := &files[i]
+		if f.Name == "My Pack" && f.Kind == FileKindFolder {
+			_ = s.myPackIDCache.Add(key, f.Id)
 			return f, nil
 		}
 	}
-	err = core.NewAPIError("'My Pack' folder missing")
-	return nil, err
+	return nil, core.NewAPIError("'My Pack' folder missing")
 }
 
 func (s *StoreClient) ListMagnets(params *store.ListMagnetsParams) (*store.ListMagnetsData, error) {
@@ -459,38 +555,9 @@ func (s *StoreClient) ListMagnets(params *store.ListMagnetsParams) (*store.ListM
 	lm := []store.ListMagnetsDataItem{}
 
 	if !s.listMagnetsCache.Get(s.getCacheKey(ctx, ""), &lm) {
-		var files []File
-		if !s.listFilesCache.Get(s.getCacheKey(ctx, ""), &files) {
-			files = []File{}
-			pageToken := ""
-			for {
-				myPackFolder, err := s.getMyPackFolder(ctx)
-				if err != nil {
-					return nil, err
-				}
-				start := time.Now()
-				res, err := s.client.ListFiles(&ListFilesParams{
-					Ctx:      Ctx{Ctx: params.Ctx},
-					Limit:    500,
-					ParentId: myPackFolder.Id,
-					Filters: map[string]map[string]any{
-						"trashed": {"eq": false},
-						"phase":   {"eq": FilePhaseComplete},
-					},
-					PageToken: pageToken,
-				})
-				stats.Record(s.Name, "list_files", time.Since(start), err != nil)
-				if err != nil {
-					return nil, err
-				}
-
-				files = append(files, res.Data.Files...)
-				pageToken = res.Data.NextPageToken
-				if pageToken == "" {
-					break
-				}
-			}
-			s.listFilesCache.Add(s.getCacheKey(ctx, ""), files)
+		files, err := s.listMyPackFiles(ctx, false)
+		if err != nil {
+			return nil, err
 		}
 
 		items := []store.ListMagnetsDataItem{}
@@ -554,7 +621,7 @@ func (s *StoreClient) RemoveMagnet(params *store.RemoveMagnetParams) (*store.Rem
 		return nil, err
 	}
 
-	s.listMagnetsCache.Remove(s.getCacheKey(ctx, ""))
+	s.invalidateFile(ctx, "", params.Id)
 
 	data := &store.RemoveMagnetData{
 		Id: params.Id,
@@ -565,38 +632,9 @@ func (s *StoreClient) RemoveMagnet(params *store.RemoveMagnetParams) (*store.Rem
 func (s *StoreClient) ListWebz(params *store.ListWebzParams) (*store.ListWebzData, error) {
 	ctx := Ctx{Ctx: params.Ctx}
 
-	var files []File
-	if !s.listFilesCache.Get(s.getCacheKey(ctx, ""), &files) {
-		files = []File{}
-		pageToken := ""
-		for {
-			myPackFolder, err := s.getMyPackFolder(ctx)
-			if err != nil {
-				return nil, err
-			}
-			start := time.Now()
-			res, err := s.client.ListFiles(&ListFilesParams{
-				Ctx:      Ctx{Ctx: params.Ctx},
-				Limit:    500,
-				ParentId: myPackFolder.Id,
-				Filters: map[string]map[string]any{
-					"trashed": {"eq": false},
-					"phase":   {"eq": FilePhaseComplete},
-				},
-				PageToken: pageToken,
-			})
-			stats.Record(s.Name, "list_files", time.Since(start), err != nil)
-			if err != nil {
-				return nil, err
-			}
-
-			files = append(files, res.Data.Files...)
-			pageToken = res.Data.NextPageToken
-			if pageToken == "" {
-				break
-			}
-		}
-		s.listFilesCache.Add(s.getCacheKey(ctx, ""), files)
+	files, err := s.listMyPackFiles(ctx, false)
+	if err != nil {
+		return nil, err
 	}
 
 	items := []store.ListWebzDataItem{}

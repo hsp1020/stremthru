@@ -6,6 +6,7 @@ on:
 
 jobs:
   discord-release-announcement:
+    if: github.repository == 'MunifTanjim/stremthru'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

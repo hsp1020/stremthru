@@ -10,6 +10,7 @@ import (
 	"github.com/MunifTanjim/stremthru/core"
 	"github.com/MunifTanjim/stremthru/internal/buddy"
 	"github.com/MunifTanjim/stremthru/internal/cache"
+	"github.com/MunifTanjim/stremthru/internal/config"
 	"github.com/MunifTanjim/stremthru/internal/logger"
 	"github.com/MunifTanjim/stremthru/internal/server"
 	"github.com/MunifTanjim/stremthru/internal/shared"
@@ -76,6 +77,9 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 	storeCode := ctx.Store.GetName().Code()
 
 	cacheKey := strings.Join([]string{ctx.ClientIP, string(storeCode), ctx.StoreAuthToken, magnetHash, strconv.Itoa(fileIdx), fileName, query.Encode()}, ":")
+	if storeCode == store.StoreCodePikPak && !config.StoreContentProxy.IsEnabled(string(store.StoreNamePikPak)) {
+		cacheKey += ":pikpak-direct"
+	}
 
 	stremLink := ""
 	if stremLinkCache.Get(cacheKey, &stremLink) {

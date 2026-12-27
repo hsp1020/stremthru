@@ -1,0 +1,70 @@
+name: PikPak Docker
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'store/**'
+      - 'internal/**'
+      - 'core/**'
+      - 'stremio/**'
+      - 'migrations/**'
+      - 'apps/**'
+      - 'packages/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '*.go'
+      - 'Dockerfile'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - '.github/workflows/pikpak-docker.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+concurrency:
+  group: pikpak-docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.repository == 'hsp1020/stremthru' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Verify PikPak
+        run: go test --tags "sqlite_fts5,sqlite_stat4" -v ./store/pikpak
+      - uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+          package_json_file: package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.x
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run dash:build
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/hsp1020/stremthru:latest
+            ghcr.io/hsp1020/stremthru:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/hsp1020/stremthru
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

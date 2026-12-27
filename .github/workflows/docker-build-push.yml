@@ -11,6 +11,7 @@ on:
 
 jobs:
   build:
+    if: github.repository == 'MunifTanjim/stremthru'
     name: build
     runs-on: [self-hosted]
     permissions:

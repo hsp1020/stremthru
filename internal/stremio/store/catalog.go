@@ -234,6 +234,15 @@ func getWebDLCatalogItems(s store.Store, storeToken string, clientIp string, idS
 
 func getCatalogItems(s store.Store, storeToken string, clientIp string, idr *ParsedId, log *logger.Logger) []CachedCatalogItem {
 	idStoreCode := idr.getStoreCode()
+	if s.GetName() == store.StoreNamePikPak && !idr.isUsenet {
+		if items, err := getPikPakDriveCatalog(s, storeToken, idr); err == nil {
+			return items
+		} else if idr.folderID != "" || isPikPakDriveAuthError(err) {
+			log.Warn("PikPak folder catalog unavailable")
+			return []CachedCatalogItem{}
+		}
+		// First sync failed or unsupported: retain existing My Pack behavior.
+	}
 
 	if idr.isUsenet {
 		return getUsenetCatalogItems(s, storeToken, clientIp, idStoreCode, log)
@@ -405,8 +414,14 @@ func handleCatalog(w http.ResponseWriter, r *http.Request) {
 	}
 
 	log := ctx.Log
+	if ctx.Store.GetName() == store.StoreNamePikPak {
+		setPikPakCatalogCacheControl(w)
+	}
 
 	extra := getExtra(r)
+	if ctx.Store.GetName() == store.StoreNamePikPak {
+		extra.Skip = max(0, extra.Skip)
+	}
 
 	res := stremio.CatalogHandlerResponse{
 		Metas: []stremio.MetaPreview{},
@@ -420,7 +435,19 @@ func handleCatalog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	items := getCatalogItems(ctx.Store, ctx.StoreAuthToken, ctx.ClientIP, idr, log)
+	var items []CachedCatalogItem
+	if ctx.Store.GetName() == store.StoreNamePikPak && !idr.isUsenet {
+		items, err = getPikPakDriveCatalog(ctx.Store, ctx.StoreAuthToken, idr)
+		if err != nil {
+			if idr.folderID != "" || isPikPakDriveAuthError(err) {
+				SendError(w, r, err)
+				return
+			}
+			items = getCatalogItems(ctx.Store, ctx.StoreAuthToken, ctx.ClientIP, idr, log)
+		}
+	} else {
+		items = getCatalogItems(ctx.Store, ctx.StoreAuthToken, ctx.ClientIP, idr, log)
+	}
 
 	if extra.Search != "" {
 		start := time.Now()
@@ -459,15 +486,16 @@ func handleCatalog(w http.ResponseWriter, r *http.Request) {
 	totalItems := len(items)
 	items = items[min(extra.Skip, totalItems):min(extra.Skip+limit, totalItems)]
 
-	hashes := make([]string, len(items))
+	hashes := make([]string, 0, len(items))
 	for i := range items {
-		item := &items[i]
-		hashes[i] = item.Hash
+		if items[i].Hash != "" || ctx.Store.GetName() != store.StoreNamePikPak {
+			hashes = append(hashes, items[i].Hash)
+		}
 	}
 
 	includeWebDLsMetaPreview := ud.EnableWebDL && (idr.storeCode == store.StoreCodeRealDebrid || idr.storeCode == store.StoreCodePremiumize || idr.storeCode == store.StoreCodeAllDebrid)
 
-	count := len(hashes)
+	count := len(items)
 	if includeWebDLsMetaPreview {
 		count += 1
 	}
@@ -490,7 +518,7 @@ func handleCatalog(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range items {
 		item := &items[i]
-		if stremId := stremIdByHash.Get(item.Hash); stremId != "" {
+		if stremId := stremIdByHash.Get(item.Hash); stremId != "" && item.Hash != "" {
 			stremId, _, _ = strings.Cut(stremId, ":")
 			item.Poster = stremio_shared.GetCinemetaPosterURL(stremId)
 			item.Background = stremio_shared.GetCinemetaBackgroundURL(stremId)

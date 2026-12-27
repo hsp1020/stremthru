@@ -48,6 +48,11 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 	case "clear_cache":
 		catalogCache.Remove(getCatalogCacheKey(idStoreCode, ctx.StoreAuthToken))
 		switch ctx.Store.GetName() {
+		case store.StoreNamePikPak:
+			if drive, ok := ctx.Store.(pikPakDriveStore); ok {
+				drive.ClearDriveCatalog(store.Ctx{APIKey: ctx.StoreAuthToken, Context: r.Context()})
+				clearPikPakCatalogCaches(ctx.StoreAuthToken, idStoreCode)
+			}
 		case store.StoreNameAlldebrid:
 			adLinksCache.Remove(getADLinksCacheKey(idStoreCode, ctx.StoreAuthToken))
 		case store.StoreNamePremiumize:

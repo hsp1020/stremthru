@@ -61,6 +61,13 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 	videoId, link, _ := strings.Cut(videoId, "::")
 
 	url := link
+	if ctx.Store.GetName() == store.StoreNamePikPak {
+		url, err = decodePikPakFileLink(link)
+		if err != nil {
+			store_video.Redirect(store_video.StoreVideoNameNoMatchingFile, w, r)
+			return
+		}
+	}
 
 	if url == "" {
 		ctx.Log.Warn("no matching file found for (" + videoIdWithLink + ")")
@@ -68,6 +75,13 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if idr.folderID != "" {
+		drive, ok := ctx.Store.(pikPakDriveStore)
+		if !ok || ctx.Store.GetName() != store.StoreNamePikPak || drive.ValidateDrivePlayback(store.Ctx{APIKey: ctx.StoreAuthToken, Context: r.Context()}, idr.folderID, videoId, url) != nil {
+			store_video.Redirect(store_video.StoreVideoNameNoMatchingFile, w, r)
+			return
+		}
+	}
 	cacheKey := strings.Join([]string{ctx.ClientIP, idr.getStoreCode(), ctx.StoreAuthToken, url}, ":")
 	if idr.getStoreCode() == string(store.StoreCodePikPak) && !config.StoreContentProxy.IsEnabled(string(store.StoreNamePikPak)) {
 		cacheKey += ":pikpak-direct-ready-v1"
@@ -203,7 +217,9 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		go torz.TryQueueMediaInfoProbe(&ctx.Context, url, stLink)
+		if idr.folderID == "" {
+			go torz.TryQueueMediaInfoProbe(&ctx.Context, url, stLink)
+		}
 
 		stremLinkCache.Add(cacheKey, stLink.Link)
 		shared.MarkPikPakRedirect(r, &ctx.Context, stLink.Link, false)

@@ -1,6 +1,8 @@
 package stremio_store
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"net/url"
 	"strings"
@@ -47,6 +49,7 @@ type ParsedId struct {
 	isDeprecated bool
 	isST         bool
 	code         string
+	folderID     string
 }
 
 func (idr *ParsedId) getStoreCode() string {
@@ -89,6 +92,24 @@ func parseId(id string) (*ParsedId, error) {
 
 	r := ParsedId{}
 	storeCode := parts[2]
+
+	for _, prefix := range []string{"pp-folder-", "st-pp-folder-"} {
+		if encoded, ok := strings.CutPrefix(storeCode, prefix); ok {
+			if len(encoded) == 0 || len(encoded) > 512 {
+				return nil, errors.New("invalid PikPak folder id")
+			}
+			raw, err := hex.DecodeString(encoded)
+			if err != nil || len(raw) == 0 {
+				return nil, errors.New("invalid PikPak folder id")
+			}
+			r.storeCode = store.StoreCodePikPak
+			r.storeName = store.StoreNamePikPak
+			r.isST = prefix == "st-pp-folder-"
+			r.folderID = string(raw)
+			r.code = prefix + hex.EncodeToString(raw)
+			return &r, nil
+		}
+	}
 	if strings.Contains(storeCode, "-") {
 		scParts := strings.Split(storeCode, "-")
 		if scParts[0] == "st" {
@@ -140,6 +161,26 @@ func parseId(id string) (*ParsedId, error) {
 	return &r, nil
 }
 
+const pikPakFileLinkMarker = "ppv1."
+
+// Traefik intentionally rejects encoded slash in request paths. A PikPak
+// locked link contains :// and /; represent its opaque bytes in one URL-safe
+// path segment, with an explicit version marker. Legacy links still decode.
+func encodePikPakFileLink(link string) string {
+	return pikPakFileLinkMarker + base64.RawURLEncoding.EncodeToString([]byte(link))
+}
+func decodePikPakFileLink(link string) (string, error) {
+	raw, marked := strings.CutPrefix(link, pikPakFileLinkMarker)
+	if !marked {
+		return link, nil
+	}
+	b, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil || !strings.HasPrefix(string(b), "stremthru://store/pikpak/") {
+		return "", errors.New("invalid PikPak file link")
+	}
+	return string(b), nil
+}
+
 func getVideoIdAndData(idWithLink string, idr *ParsedId) (id, link, name string, err error) {
 	videoId := strings.TrimPrefix(idWithLink, getIdPrefix(idr.getStoreCode()))
 	idPrefix := ""
@@ -154,6 +195,12 @@ func getVideoIdAndData(idWithLink string, idr *ParsedId) (id, link, name string,
 	link, err = url.PathUnescape(escapedLink)
 	if err != nil {
 		return "", "", "", err
+	}
+	if idr.storeCode == store.StoreCodePikPak {
+		link, err = decodePikPakFileLink(link)
+		if err != nil {
+			return "", "", "", err
+		}
 	}
 	if l, err := url.Parse(link); err != nil || l.Scheme == "" {
 		name = link

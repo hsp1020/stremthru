@@ -85,7 +85,7 @@ func GetManifest(r *http.Request, ud *UserData) (*stremio.Manifest, error) {
 						storeName := store.StoreName(name)
 						storeCode := storeName.Code()
 
-						s := shared.GetStoreByCode(string(storeCode))
+						s := resolveStoreByCode(string(storeCode))
 						if s == nil {
 							return nil, core.NewError("invalid store code: " + string(storeCode))
 						}
@@ -117,6 +117,10 @@ func GetManifest(r *http.Request, ud *UserData) (*stremio.Manifest, error) {
 								catalogs = append(catalogs, getManifestCatalog(webdlCode, ud.HideCatalog))
 							}
 						}
+						if storeName == store.StoreNamePikPak {
+							addPikPakFolderCatalogs(r, s, storeToken, code, ud.HideCatalog, &catalogs, &idPrefixes)
+						}
+
 					}
 				}
 			}
@@ -128,7 +132,7 @@ func GetManifest(r *http.Request, ud *UserData) (*stremio.Manifest, error) {
 			storeName := store.StoreName(ud.StoreName)
 			storeCode := string(storeName.Code())
 
-			s := shared.GetStoreByCode(string(storeCode))
+			s := resolveStoreByCode(string(storeCode))
 			if s == nil {
 				return nil, core.NewError("invalid store code: " + string(storeCode))
 			}
@@ -164,6 +168,10 @@ func GetManifest(r *http.Request, ud *UserData) (*stremio.Manifest, error) {
 					catalogs = append(catalogs, getManifestCatalog(webdlCode, ud.HideCatalog))
 				}
 			}
+			if storeName == store.StoreNamePikPak {
+				addPikPakFolderCatalogs(r, s, storeToken, storeCode, ud.HideCatalog, &catalogs, &idPrefixes)
+			}
+
 		}
 	} else {
 		name = "StremThru Store"
@@ -228,5 +236,11 @@ func handleManifest(w http.ResponseWriter, r *http.Request) {
 
 	stremio_shared.ClaimAddonOnStremioAddonsDotNet(manifest, "eyJhbGciOiJkaXIiLCJlbmMiOiJBMTI4Q0JDLUhTMjU2In0..9hY0hRGJ_MmMb5g39-Y_pg.shmFmHHoqoxyAv42csODUejG7r65_pLIfv6LxFNakQ1ed_OcyTDU3He79vWCYk42__uCclJZ4ZbpqZO-Oo2khmndQlwQmgTfpwGzPBxqz1oOq0GOn2R3KDyzHln6Lie0.se53UR-KR8hCCZgO4b3daA")
 
+	for _, catalog := range manifest.Catalogs {
+		if idr, e := parseId(catalog.Id); e == nil && idr.storeCode == store.StoreCodePikPak {
+			setPikPakCatalogCacheControl(w)
+			break
+		}
+	}
 	SendResponse(w, r, 200, manifest)
 }

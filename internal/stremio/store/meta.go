@@ -245,6 +245,17 @@ type contentInfo struct {
 }
 
 func getStoreContentInfo(s store.Store, storeToken string, id string, clientIp string, idr *ParsedId) (*contentInfo, error) {
+	if idr.folderID != "" {
+		drive, ok := s.(pikPakDriveStore)
+		if !ok || s.GetName() != store.StoreNamePikPak {
+			return nil, fmt.Errorf("PikPak folder store unavailable")
+		}
+		info, err := drive.DriveFolderContent(store.Ctx{APIKey: storeToken}, idr.folderID, id)
+		if err != nil {
+			return nil, err
+		}
+		return &contentInfo{info, ""}, nil
+	}
 	if idr.isUsenet {
 		switch s.GetName() {
 		case store.StoreNameStremThru:
@@ -459,6 +470,9 @@ func handleMeta(w http.ResponseWriter, r *http.Request) {
 	}
 
 	log := ctx.Log
+	if ctx.Store.GetName() == store.StoreNamePikPak {
+		setPikPakCatalogCacheControl(w)
+	}
 
 	eud := ud.GetEncoded()
 
@@ -514,10 +528,18 @@ func handleMeta(w http.ResponseWriter, r *http.Request) {
 	start = time.Now()
 	if idr.isUsenet {
 		meta.Description = getMetaPreviewDescriptionForUsenet(cInfo.Hash, cInfo.Name, cInfo.largestFilename)
-	} else if idr.isWebDL {
-		meta.Description = getMetaPreviewDescriptionForWebDL(cInfo.Hash, cInfo.Name, false)
+	} else if idr.isWebDL || (idr.folderID != "" && cInfo.Hash == "") {
+		if idr.folderID != "" {
+			meta.Description = pikPakDriveDescription(cInfo.Hash, cInfo.Name)
+		} else {
+			meta.Description = getMetaPreviewDescriptionForWebDL(cInfo.Hash, cInfo.Name, false)
+		}
 	} else {
-		meta.Description = getMetaPreviewDescriptionForTorrent(cInfo.Hash, cInfo.Name)
+		if idr.folderID != "" {
+			meta.Description = pikPakDriveDescription(cInfo.Hash, cInfo.Name)
+		} else {
+			meta.Description = getMetaPreviewDescriptionForTorrent(cInfo.Hash, cInfo.Name)
+		}
 
 		if stremIdByHashes, err := torrent_stream.GetStremIdByHashes([]string{cInfo.Hash}); err != nil {
 			log.Error("failed to get strem id by hashes", "error", err)
@@ -571,7 +593,12 @@ func handleMeta(w http.ResponseWriter, r *http.Request) {
 
 	tpttr, err := util.ParseTorrentTitle(cInfo.Name)
 	if err != nil {
-		pttLog.Warn("failed to parse", "error", err, "title", cInfo.Name)
+		if idr.folderID == "" {
+			pttLog.Warn("failed to parse", "error", err, "title", cInfo.Name)
+		}
+		if tpttr == nil {
+			tpttr = &ptt.Result{}
+		}
 	}
 
 	for i := range cInfo.Files {
@@ -583,6 +610,8 @@ func handleMeta(w http.ResponseWriter, r *http.Request) {
 		videoId := ""
 		if ctx.Store.GetName() == store.StoreNamePremiumize {
 			videoId = id + ":" + url.PathEscape(f.Name)
+		} else if ctx.Store.GetName() == store.StoreNamePikPak {
+			videoId = id + ":" + encodePikPakFileLink(f.Link)
 		} else {
 			videoId = id + ":" + url.PathEscape(f.Link)
 		}
@@ -596,7 +625,9 @@ func handleMeta(w http.ResponseWriter, r *http.Request) {
 		season, episode := -1, -1
 		pttr, err := util.ParseTorrentTitle(f.Name)
 		if err != nil {
-			pttLog.Warn("failed to parse", "error", err, "title", f.Name)
+			if idr.folderID == "" {
+				pttLog.Warn("failed to parse", "error", err, "title", f.Name)
+			}
 		} else {
 			if len(pttr.Seasons) > 0 {
 				season = pttr.Seasons[0]
@@ -632,7 +663,7 @@ func handleMeta(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	if !idr.isUsenet && !idr.isWebDL && !ctx.Store.GetName().Code().HasUntrustedData() {
+	if !idr.isUsenet && !idr.isWebDL && (idr.folderID == "" || cInfo.Hash != "") && !ctx.Store.GetName().Code().HasUntrustedData() {
 		go torrent_info.Upsert([]torrent_info.TorrentInfoInsertData{tInfo}, "", ctx.Store.GetName().Code() != store.StoreCodeRealDebrid)
 	}
 

@@ -46,6 +46,7 @@ type StoreClient struct {
 	hashByFileID     cache.Cache[string]
 	availability     *resourceAvailability
 	freshSaves       cache.Cache[bool]
+	driveIndexes     *driveIndexes
 }
 
 func NewStoreClient(config *StoreClientConfig) *StoreClient {
@@ -71,6 +72,7 @@ func NewStoreClient(config *StoreClientConfig) *StoreClient {
 	c.fileIDByHash = cache.NewLRUCache[string](&cache.CacheConfig{Name: "store:pikpak:fileIDByHash", Lifetime: 5 * time.Minute, MaxSize: 32768})
 	c.hashByFileID = cache.NewLRUCache[string](&cache.CacheConfig{Name: "store:pikpak:hashByFileID", Lifetime: 5 * time.Minute, MaxSize: 32768})
 	c.availability = newResourceAvailability()
+	c.driveIndexes = newDriveIndexes()
 	c.freshSaves = cache.NewLRUCache[bool](&cache.CacheConfig{Name: "store:pikpak:freshSaves", Lifetime: 10 * time.Minute, MaxSize: 32768})
 
 	return c
@@ -317,6 +319,7 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 	s.listMagnetsCache.Remove(s.getCacheKey(ctx, ""))
 	s.listFilesCache.Remove(s.getCacheKey(ctx, ""))
 
+	s.markDriveDirty(ctx)
 	s.freshSaves.Add(s.getCacheKey(ctx, "hash:"+magnet.Hash), true)
 	data.Id = res.Data.Task.FileId
 	s.rememberFreshRoot(ctx, magnet.Hash, data.Id)
@@ -333,6 +336,7 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 			log.Error("error waiting for task complete", "error", err)
 		}
 		if task.Phase == FilePhaseComplete && data.Id != "" {
+			s.markDriveDirty(ctx)
 			mRes, err := s.GetMagnet(&store.GetMagnetParams{Ctx: ctx.Ctx, Id: data.Id})
 			if err != nil {
 				return nil, err
@@ -653,6 +657,7 @@ func (s *StoreClient) RemoveMagnet(params *store.RemoveMagnetParams) (*store.Rem
 	}
 
 	s.invalidateFile(ctx, "", params.Id)
+	s.markDriveDirty(ctx)
 
 	data := &store.RemoveMagnetData{
 		Id: params.Id,

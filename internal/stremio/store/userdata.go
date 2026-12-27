@@ -123,6 +123,9 @@ func (ud UserData) GetRequestContext(r *http.Request, idr *ParsedId) (*Ctx, erro
 	ctx.Log = server.GetReqCtx(r).Log
 
 	storeToken := ud.StoreToken
+	if idr.folderID != "" && (idr.isST != (ud.StoreName == "") || (!idr.isST && ud.StoreName != string(store.StoreNamePikPak))) {
+		return ctx, errors.New("invalid PikPak folder credentials")
+	}
 	if idr.isST {
 		user, err := util.ParseBasicAuth(storeToken)
 		if err != nil {
@@ -138,14 +141,16 @@ func (ud UserData) GetRequestContext(r *http.Request, idr *ParsedId) (*Ctx, erro
 				idr.storeName = store.StoreName(config.StoreAuthToken.GetPreferredStore(ctx.ProxyAuthUser))
 			}
 			storeToken = config.StoreAuthToken.GetToken(ctx.ProxyAuthUser, string(idr.storeName))
+		} else if idr.folderID != "" {
+			return ctx, errors.New("invalid PikPak folder credentials")
 		}
 	}
 
 	if idr.storeName == store.StoreNameStremThru {
-		ctx.Store = shared.GetStore(string(idr.storeName))
+		ctx.Store = resolveStore(string(idr.storeName))
 		ctx.StoreAuthToken = ud.StoreToken
 	} else if storeToken != "" {
-		ctx.Store = shared.GetStore(string(idr.storeName))
+		ctx.Store = resolveStore(string(idr.storeName))
 		ctx.StoreAuthToken = storeToken
 	}
 

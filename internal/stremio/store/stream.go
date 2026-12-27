@@ -122,6 +122,9 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		if ctx.Store.GetName() == store.StoreNamePikPak {
+			setPikPakCatalogCacheControl(w)
+		}
 		videoId, link, name, err := getVideoIdAndData(videoIdWithLink, idr)
 		if err != nil {
 			LogError(r, "failed to parse link", err)
@@ -361,7 +364,7 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			if !isAnime && !matcher.IdR.isUsenet && !matcher.IdR.isWebDL && meta == nil {
+			if !isAnime && !matcher.IdR.isUsenet && !matcher.IdR.isWebDL && (matcher.IdR.folderID == "" || cInfo.Hash != "") && meta == nil {
 				stremIdByHash, err := torrent_stream.GetStremIdByHashes([]string{cInfo.Hash})
 				if err != nil {
 					log.Error("failed to get strem id by hashes", "error", err)
@@ -381,7 +384,12 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 
 			tpttr, err := util.ParseTorrentTitle(cInfo.Name)
 			if err != nil {
-				pttLog.Warn("failed to parse", "error", err, "title", cInfo.Name)
+				if matcher.IdR.folderID == "" {
+					pttLog.Warn("failed to parse", "error", err, "title", cInfo.Name)
+				}
+				if tpttr == nil {
+					tpttr = &ptt.Result{}
+				}
 			}
 			tSeason, tEpisode := -1, -1
 			if len(tpttr.Seasons) == 1 {
@@ -446,7 +454,9 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 								break
 							}
 						} else {
-							pttLog.Warn("failed to parse", "error", err, "title", f.Name)
+							if matcher.IdR.folderID == "" {
+								pttLog.Warn("failed to parse", "error", err, "title", f.Name)
+							}
 						}
 					} else {
 						if r, err := util.ParseTorrentTitle(f.Name); err == nil {
@@ -470,7 +480,9 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 								}
 							}
 						} else {
-							pttLog.Warn("failed to parse", "error", err, "title", f.Name)
+							if matcher.IdR.folderID == "" {
+								pttLog.Warn("failed to parse", "error", err, "title", f.Name)
+							}
 						}
 					}
 					pttr = nil
@@ -485,7 +497,11 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			streamId := matcher.IdPrefix + matcher.MagnetId + "::" + file.Link
+			playbackLink := file.Link
+			if matcher.Store.GetName() == store.StoreNamePikPak {
+				playbackLink = encodePikPakFileLink(file.Link)
+			}
+			streamId := matcher.IdPrefix + matcher.MagnetId + "::" + playbackLink
 			streamUrl := streamBaseUrl.JoinPath(url.PathEscape(streamId), "/")
 			if file.Name != "" {
 				streamUrl = streamUrl.JoinPath(url.PathEscape(file.Name))
@@ -516,7 +532,9 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 						episode = tEpisode
 					}
 				} else {
-					pttLog.Warn("failed to parse", "error", err, "title", file.Name)
+					if matcher.IdR.folderID == "" {
+						pttLog.Warn("failed to parse", "error", err, "title", file.Name)
+					}
 				}
 			}
 			if pttr != nil {
@@ -571,13 +589,13 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 						IsProxied: matcher.IdR.isST && config.StoreContentProxy.IsEnabled(string(storeName)),
 					},
 				}
-				if !matcher.IdR.isUsenet && !matcher.IdR.isWebDL {
+				if !matcher.IdR.isUsenet && !matcher.IdR.isWebDL && (matcher.IdR.folderID == "" || cInfo.Hash != "") {
 					stremio_transformer.ApplyMediaInfo(data, torrent_stream.GetMediaInfo(cInfo.Hash, file.Path))
 				}
 				if matcher.IdR.isUsenet {
 					data.Addon.Name = "Usenet Store"
 					data.Kind = stremio_transformer.StreamExtractorResultKindNewz
-				} else if matcher.IdR.isWebDL {
+				} else if matcher.IdR.isWebDL || (matcher.IdR.folderID != "" && cInfo.Hash == "") {
 					data.Addon.Name = "WebDL Store"
 				} else {
 					data.Addon.Name = "Store"

@@ -139,22 +139,36 @@ func (g *pikPakReadinessGate) check(ctx context.Context, client *http.Client, ac
 		}
 		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		firstResult := probePikPakReadiness(probeCtx, client, link, first, report, 1)
+		var observation pikPakColdObservation
+		observeReport := func(sample string, attempt int, p pikPakProbeResult) {
+			if observation.at.IsZero() && pikPakColdEvidence(p) {
+				observation = pikPakColdObservation{at: time.Now(), probe: p}
+			}
+			report(sample, attempt, p)
+		}
+		startExperiment := func() {
+			if !observation.at.IsZero() && !PikPakWaitEnabled() {
+				pikPakColdExperiment.start(client, account, lockedLink, link, observation)
+			}
+		}
+		firstResult := probePikPakReadiness(probeCtx, client, link, first, observeReport, 1)
 		if firstResult == pikPakReadinessReady {
 			g.states.AddWithLifetime(key, pikPakReadinessState{ready: true}, 3*time.Hour)
 			return nil, nil
 		}
 		if firstResult != pikPakReadinessIncomplete && !known {
+			startExperiment()
 			return nil, nil
 		}
 		select {
 		case <-time.After(retryDelay):
 		case <-probeCtx.Done():
 		}
-		if probeCtx.Err() == nil && probePikPakReadiness(probeCtx, client, link, first, report, 2) == pikPakReadinessReady {
+		if probeCtx.Err() == nil && probePikPakReadiness(probeCtx, client, link, first, observeReport, 2) == pikPakReadinessReady {
 			g.states.AddWithLifetime(key, pikPakReadinessState{ready: true}, 3*time.Hour)
 			return nil, nil
 		}
+		startExperiment()
 		g.states.Add(key, pikPakReadinessState{retryAfter: time.Now().Add(PikPakReadinessNoticeTTL)})
 		return nil, ErrPikPakMediaNotReady
 	})

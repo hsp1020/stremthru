@@ -121,6 +121,9 @@ func TestPikPakFolderHTTPRoutes(t *testing.T) {
 	}
 	var manifest stremio.Manifest
 	read(run(prefix+"/manifest.json", false), &manifest)
+	if manifest.Version != getStoreManifestVersion(config.Version, manifest.Catalogs) || manifest.Version == config.Version {
+		t.Fatalf("PikPak cache generation unchanged: %s", manifest.Version)
+	}
 	if len(manifest.Catalogs) != 3 || manifest.Catalogs[0].Id != "st:store:pp" || manifest.Catalogs[1].Id != "st:store:pp-webdl" || manifest.Catalogs[2].Name != "Movies PP" {
 		t.Fatalf("manifest catalogs %+v", manifest.Catalogs)
 	}
@@ -211,5 +214,44 @@ func TestPikPakFolderHTTPRoutes(t *testing.T) {
 	read(run(prefix+"/manifest.json", false), &manifest)
 	if len(manifest.Catalogs) != 2 {
 		t.Fatal("deleted folder remains advertised")
+	}
+}
+
+func TestStoreManifestPikPakCacheGeneration(t *testing.T) {
+	const base = "0.106.0"
+	for _, tc := range []struct {
+		name  string
+		codes []string
+		want  string
+	}{
+		{"direct PikPak", []string{"pp", "pp-webdl", "pp-folder-6162"}, base + "+pikpak.2"},
+		{"aggregate PikPak", []string{"st-rd", "st-pp", "st-pp-webdl"}, base + "+pikpak.2"},
+		{"other direct", []string{"rd"}, base},
+		{"other aggregate", []string{"st-rd", "st-tb"}, base},
+		{"unconfigured", nil, base},
+		{"no authenticated PikPak base", []string{"pp-webdl", "pp-folder-6162"}, base},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			catalogs := []stremio.Catalog{}
+			for _, code := range tc.codes {
+				catalogs = append(catalogs, getManifestCatalog(code, false))
+			}
+			if got := getStoreManifestVersion(base, catalogs); got != tc.want {
+				t.Fatalf("version %q want %q", got, tc.want)
+			}
+			for i, code := range tc.codes {
+				if catalogs[i].Id != getCatalogId(code) {
+					t.Fatal("catalog ID changed")
+				}
+			}
+		})
+	}
+	if got := getStoreManifestVersion("0.106.0+build.3", []stremio.Catalog{getManifestCatalog("pp", false)}); got != "0.106.0+build.3.pikpak.2" {
+		t.Fatal("existing build metadata not preserved")
+	}
+	req := httptest.NewRequest(http.MethodGet, "https://example.test/stremio/store/manifest.json", nil)
+	pub, err := GetManifest(req, &UserData{})
+	if err != nil || pub.Version != config.Version || pub.ID != "test.example.store" || len(pub.Catalogs) != 0 {
+		t.Fatalf("public manifest changed: %v %v", pub, err)
 	}
 }

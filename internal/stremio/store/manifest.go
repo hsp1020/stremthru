@@ -57,6 +57,21 @@ func getManifestCatalog(code string, hideCatalog bool) stremio.Catalog {
 	}
 }
 
+// PikPak's opaque video IDs changed. Existing clients that key metadata
+// by the manifest version must not reuse the old encoded-slash video IDs.
+// Scope the cache generation to authenticated PikPak base catalogs only.
+func getStoreManifestVersion(base string, catalogs []stremio.Catalog) string {
+	for _, catalog := range catalogs {
+		if catalog.Id == getCatalogId(string(store.StoreCodePikPak)) || catalog.Id == getCatalogId("st-"+string(store.StoreCodePikPak)) {
+			if strings.Contains(base, "+") {
+				return base + ".pikpak.2"
+			}
+			return base + "+pikpak.2"
+		}
+	}
+	return base
+}
+
 func GetManifest(r *http.Request, ud *UserData) (*stremio.Manifest, error) {
 	isConfigured := ud.HasRequiredValues()
 
@@ -195,7 +210,7 @@ func GetManifest(r *http.Request, ud *UserData) (*stremio.Manifest, error) {
 		ID:          id,
 		Name:        name,
 		Description: description,
-		Version:     config.Version,
+		Version:     getStoreManifestVersion(config.Version, catalogs),
 		Logo:        logo,
 		Resources: []stremio.Resource{
 			{

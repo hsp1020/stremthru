@@ -1,8 +1,10 @@
 package pikpak
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -234,24 +236,107 @@ func TestNewCompleteTaskAvoidsTaskListing(t *testing.T) {
 func TestFastTaskPoll(t *testing.T) {
 	ctx := Ctx{Ctx: store.Ctx{APIKey: "poll:test"}}
 	mockAuth(t, ctx)
-	calls := 0
+	var polls []time.Time
 	s := NewStoreClient(&StoreClientConfig{HTTPClient: &http.Client{Transport: mockTransport(func(r *http.Request) (*http.Response, error) {
-		calls++
+		polls = append(polls, time.Now())
 		if r.URL.Path != "/drive/v1/tasks/task" {
 			t.Fatalf("unexpected poll path %s", r.URL.Path)
+		}
+		if len(polls) < 3 {
+			return jsonResponse(r, 200, `{"id":"task","phase":"PHASE_TYPE_RUNNING"}`)
 		}
 		return jsonResponse(r, 200, `{"id":"task","file_id":"file","phase":"PHASE_TYPE_COMPLETE"}`)
 	})}})
 	start := time.Now()
 	task, err := s.waitForTaskComplete(ctx, Task{Id: "task", Phase: FilePhaseRunning})
-	elapsed := time.Since(start)
-	if err != nil || task.Phase != FilePhaseComplete || task.FileId != "file" || calls != 1 {
-		t.Fatalf("poll result %v, %v, calls %d", task, err, calls)
+	if err != nil || task.Phase != FilePhaseComplete || task.FileId != "file" || len(polls) != 3 {
+		t.Fatalf("poll result %v, %v, calls %d", task, err, len(polls))
 	}
-	if elapsed < 300*time.Millisecond || elapsed > 3*time.Second {
-		t.Fatalf("expected quick first poll, elapsed %s", elapsed)
+	prev := start
+	for i, poll := range polls {
+		// Broad scheduling tolerance but rejects old initial 350ms and third
+		// exponential wait 1400ms. Mock response time is negligible.
+		interval := poll.Sub(prev)
+		if interval < 475*time.Millisecond || interval > 1200*time.Millisecond {
+			t.Fatalf("poll %d was not near 500ms: %s", i+1, interval)
+		}
+		t.Logf("poll %d interval: %s", i+1, interval)
+		prev = poll
 	}
-	t.Logf("first poll completed in %s", elapsed)
+}
+
+func TestTaskPollTerminalAndCancellation(t *testing.T) {
+	ctx := Ctx{Ctx: store.Ctx{APIKey: "poll-terminal:test"}}
+	mockAuth(t, ctx)
+	calls := 0
+	s := NewStoreClient(&StoreClientConfig{HTTPClient: &http.Client{Transport: mockTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return jsonResponse(r, 200, `{"id":"task","phase":"PHASE_TYPE_RUNNING"}`)
+	})}})
+	for _, initial := range []Task{{Id: "task", Phase: FilePhaseComplete}, {Id: "task", Phase: FilePhaseError}, {Phase: FilePhaseRunning}} {
+		got, err := s.waitForTaskComplete(ctx, initial)
+		if err != nil || got == nil || got.Id != initial.Id || got.Phase != initial.Phase || calls != 0 {
+			t.Fatalf("terminal task polled: %v %v calls=%d", got, err, calls)
+		}
+	}
+	canceled, cancel := context.WithCancel(ctx.GetContext())
+	cancel()
+	c := ctx
+	c.Context = canceled
+	got, err := s.waitForTaskComplete(c, Task{Id: "task", Phase: FilePhaseRunning})
+	if !errors.Is(err, context.Canceled) || got == nil || calls != 0 {
+		t.Fatalf("canceled task polled: %v %v calls=%d", got, err, calls)
+	}
+	bounded, stop := context.WithTimeout(ctx.GetContext(), 120*time.Millisecond)
+	defer stop()
+	c.Context = bounded
+	got, err = s.waitForTaskComplete(c, Task{Id: "task", Phase: FilePhaseRunning})
+	if !errors.Is(err, context.DeadlineExceeded) || got == nil || calls != 0 {
+		t.Fatalf("deadline task polled: %v %v calls=%d", got, err, calls)
+	}
+}
+
+func TestTaskPollErrorAndCancellationAfterFirstPoll(t *testing.T) {
+	ctx := Ctx{Ctx: store.Ctx{APIKey: "poll-error:test"}}
+	mockAuth(t, ctx)
+	t.Run("upstream error", func(t *testing.T) {
+		calls := 0
+		s := NewStoreClient(&StoreClientConfig{HTTPClient: &http.Client{Transport: mockTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			return jsonResponse(r, 400, `{"error":"invalid_task","error_code":400,"error_description":"invalid task"}`)
+		})}})
+		got, err := s.waitForTaskComplete(ctx, Task{Id: "task", Phase: FilePhaseRunning})
+		if err == nil || got == nil || got.Phase != FilePhaseRunning || calls != 1 {
+			t.Fatalf("upstream error retried: %v %v calls=%d", got, err, calls)
+		}
+	})
+	t.Run("terminal error phase", func(t *testing.T) {
+		calls := 0
+		s := NewStoreClient(&StoreClientConfig{HTTPClient: &http.Client{Transport: mockTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			return jsonResponse(r, 200, `{"id":"task","phase":"PHASE_TYPE_ERROR"}`)
+		})}})
+		got, err := s.waitForTaskComplete(ctx, Task{Id: "task", Phase: FilePhaseRunning})
+		if err != nil || got == nil || got.Phase != FilePhaseError || calls != 1 {
+			t.Fatalf("error phase not terminal: %v %v calls=%d", got, err, calls)
+		}
+	})
+	t.Run("cancel after poll", func(t *testing.T) {
+		bounded, cancel := context.WithCancel(ctx.GetContext())
+		defer cancel()
+		c := ctx
+		c.Context = bounded
+		calls := 0
+		s := NewStoreClient(&StoreClientConfig{HTTPClient: &http.Client{Transport: mockTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			cancel()
+			return jsonResponse(r, 200, `{"id":"task","phase":"PHASE_TYPE_RUNNING"}`)
+		})}})
+		got, err := s.waitForTaskComplete(c, Task{Id: "task", Phase: FilePhaseRunning})
+		if !errors.Is(err, context.Canceled) || got == nil || calls != 1 {
+			t.Fatalf("cancellation ignored: %v %v calls=%d", got, err, calls)
+		}
+	})
 }
 
 func TestPikPakGeneratedLinkTiming(t *testing.T) {

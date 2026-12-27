@@ -121,9 +121,9 @@ func (s *StoreClient) waitForTaskComplete(ctx Ctx, initial Task) (*Task, error) 
 	deadline, cancel := context.WithTimeout(ctx.GetContext(), 15*time.Second)
 	defer cancel()
 	ctx.Context = deadline
-	delay := 350 * time.Millisecond
+	const pollInterval = 500 * time.Millisecond
 	for {
-		timer := time.NewTimer(delay)
+		timer := time.NewTimer(pollInterval)
 		select {
 		case <-deadline.Done():
 			timer.Stop()
@@ -138,7 +138,6 @@ func (s *StoreClient) waitForTaskComplete(ctx Ctx, initial Task) (*Task, error) 
 		if t.Phase == FilePhaseComplete || t.Phase == FilePhaseError {
 			return t, nil
 		}
-		delay = min(delay*2, 5*time.Second)
 	}
 }
 

@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
 type readinessTransport func(*http.Request) (*http.Response, error)
@@ -193,5 +195,60 @@ func TestPlaybackStatusVideoTTL(t *testing.T) {
 				t.Errorf("%s %s: %v", name, video, got)
 			}
 		}
+	}
+}
+
+func TestPikPakSharedLinkSurvivesOwnerCancellation(t *testing.T) {
+	oldGate, oldHTTP, oldProxy := pikPakReadiness, pikPakProbeHTTP, config.StoreContentProxy
+	config.StoreContentProxy = config.StoreContentProxyMap{"pikpak": false, "*": false}
+	defer func() { pikPakReadiness, pikPakProbeHTTP, config.StoreContentProxy = oldGate, oldHTTP, oldProxy }()
+	pikPakReadiness = newPikPakReadinessGate()
+	base, n := readinessClient(t, func(int) int { return 206 }, func(int) bool { return false })
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	pikPakProbeHTTP = &http.Client{Transport: readinessTransport(func(r *http.Request) (*http.Response, error) {
+		once.Do(func() { close(started); <-release })
+		return base.Transport.RoundTrip(r)
+	})}
+	owner, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := httptest.NewRequest(http.MethodGet, "http://localhost/stream", nil).WithContext(owner)
+	req = server.SetReqCtx(req, &server.ReqCtx{StartTime: time.Now(), Log: logger.New(req.Context())})
+	ctx := &storecontext.Context{Store: &readinessStore{name: store.StoreNamePikPak, fresh: true}, StoreAuthToken: "shared-owner"}
+	defer BeginPikPakPlayback(req, ctx, "wrap")()
+	var group singleflight.Group
+	first := group.DoChan("shared-link", func() (any, error) {
+		return GenerateSharedStremThruLink(req, ctx, "locked", "video.mkv")
+	})
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("probe did not start")
+	}
+	second := group.DoChan("shared-link", func() (any, error) {
+		t.Error("duplicate shared generation")
+		return nil, errors.New("duplicate")
+	})
+	cancel()
+	// The active waiter must not receive cancellation before the probe settles.
+	select {
+	case got := <-second:
+		close(release)
+		t.Fatalf("premature shared result: %+v", got)
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(release)
+	for _, ch := range []<-chan singleflight.Result{first, second} {
+		select {
+		case got := <-ch:
+			if got.Err != nil || !got.Shared || got.Val == nil || got.Val.(*store.GenerateLinkData).Link != "https://cdn.mypikpak.com/media" {
+				t.Fatalf("poisoned shared result %+v", got)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("shared caller did not finish")
+		}
+	}
+	if n.Load() != 2 {
+		t.Fatalf("expected one head/tail probe, got %d", n.Load())
 	}
 }

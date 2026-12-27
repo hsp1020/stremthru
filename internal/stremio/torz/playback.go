@@ -290,7 +290,7 @@ func handleResolvedStrem(w http.ResponseWriter, r *http.Request, ctx *Ctx, sid, 
 		if stremio_shared.NeedsPikPakEpisodeResolution(storeCode, sid) {
 			selectedFilename = file.GetName()
 		}
-		glRes, err := shared.GenerateStremThruLink(r, &ctx.Context, link, selectedFilename)
+		glRes, err := shared.GenerateSharedStremThruLink(r, &ctx.Context, link, selectedFilename)
 		if errors.Is(err, shared.ErrPikPakMediaNotReady) {
 			return &stremResult{error_level: logger.LevelWarn, error_log: "PikPak media not ready", error_video: store_video.StoreVideoNameDownloading}, err
 		}
@@ -321,6 +321,12 @@ func handleResolvedStrem(w http.ResponseWriter, r *http.Request, ctx *Ctx, sid, 
 	if strem.error_log != "" {
 		ctx.PlaybackTiming.SetOutcome("status_video")
 		log.Log(strem.error_level, strem.error_log, "error", err, "store.name", ctx.Store.GetName())
+		if shared.IsTransientPikPakPlaybackError(ctx.Store.GetName(), err) {
+			// Do not let an HTTP cancellation/deadline poison future playback.
+			w.Header().Set("Cache-Control", "no-store")
+			store_video.Redirect(strem.error_video, w, r)
+			return
+		}
 		ttl := shared.PlaybackStatusVideoTTL(ctx.Store.GetName(), strem.error_video)
 		if ttl == shared.PikPakReadinessNoticeTTL {
 			w.Header().Set("Cache-Control", "no-store")

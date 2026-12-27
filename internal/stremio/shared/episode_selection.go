@@ -23,7 +23,7 @@ func NeedsPikPakEpisodeResolution(code store.StoreCode, sid string) bool {
 // wrong cached URL can bypass the resolver after deployment.
 func PikPakEpisodeCacheSuffix(code store.StoreCode, sid string) string {
 	if NeedsPikPakEpisodeResolution(code, sid) {
-		return ":episode-evidence-v1"
+		return ":episode-evidence-v2"
 	}
 	return ""
 }

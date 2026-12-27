@@ -134,3 +134,24 @@ func TestEpisodeResolverOnlyPikPakIMDBSeries(t *testing.T) {
 	}
 	mustEpisode(t, "Show S02", "tt1234:2:1", "", "", namedFiles("Show.E13.mkv", "Show.E14.mkv"))
 }
+
+func TestEpisodeCodecAudioRegression(t *testing.T) {
+	folder := "Taxi Driver S01 KOREAN 1080p NF WEBRip DDP2 0 x264-HBO"
+	files := namedFiles("Taxi.Driver.S01E01.1080p.NF.WEB-DL.DDP2.0.x264-HBO[eztv.re].mkv", "Taxi.Driver.S01E02.1080p.NF.WEB-DL.DDP2.0.x264-HBO[eztv.re].mkv", "Taxi.Driver.S01E03.1080p.NF.WEB-DL.DDP2.0.x264-HBO[eztv.re].mkv")
+	got := mustEpisode(t, folder, "tt13759970:1:2", files[1].GetName(), files[1].GetName(), files)
+	if !got.TagSafe || got.CandidateCount != 1 {
+		t.Fatalf("explicit coordinate not confirmed: %+v", got)
+	}
+	mustEpisode(t, folder, "tt13759970:2:2", files[1].GetName(), "", files)
+	mustEpisode(t, "Show S01", "tt1234:1:2", "", "", namedFiles("Show.1x02.mkv", "Show.1x03.mkv"))
+	mustEpisode(t, "Show S01", "tt1234:1:2", "", "", namedFiles("Show.S01E03.S01E02.DDP2.0.x264.mkv"))
+}
+
+func TestEpisodeH264DuplicateSeasonEvidence(t *testing.T) {
+	folder := "[AnoZu] You and I Are Polar Opposites S02 1080p CR WEB-DL Dual-Audio DDP 2.0 H.264 | Seihantai na Kimi to Boku 2nd Season"
+	files := namedFiles("You.and.I.Are.Polar.Opposites.2026.S02E01.REPACK.1080p.CR.WEB-DL.DUAL.DDP2.0.H.264-AnoZu.mkv", "You.and.I.Are.Polar.Opposites.2026.S02E02.REPACK.1080p.CR.WEB-DL.DUAL.DDP2.0.H.264-AnoZu.mkv")
+	got := mustEpisode(t, folder, "tt36034547:2:1", files[0].GetName(), files[0].GetName(), files)
+	if !got.TagSafe || got.CandidateCount != 1 {
+		t.Fatalf("duplicate consistent season evidence rejected: %+v", got)
+	}
+}

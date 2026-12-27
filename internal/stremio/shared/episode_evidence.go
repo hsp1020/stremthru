@@ -30,7 +30,6 @@ var (
 	// Coordinates are processed before stand-alone episode markers so S01E01
 	// can be parsed without permissive bare-digit/technical-number guessing.
 	sxeCoordinate          = regexp.MustCompile("(?i)s[ ._-]*([0-9]{1,3})[ ._-]*e(?:p)?[ ._-]*([0-9]{1,4})")
-	xCoordinate            = regexp.MustCompile("(?i)([0-9]{1,2})[ ._-]*x[ ._-]*([0-9]{1,4})")
 	seasonEnglish          = regexp.MustCompile("(?i)season[ ._-]*(" + seasonNumber + ")")
 	seasonOrdinal          = regexp.MustCompile("(?i)(" + seasonNumber + ")[ ._-]+season")
 	seasonShort            = regexp.MustCompile("(?i)s[ ._-]*([0-9]{1,3})")
@@ -43,7 +42,6 @@ var (
 	episodeRangeEnglish    = regexp.MustCompile("(?i)(?:s[ ._-]*[0-9]{1,3}[ ._-]*)?(?:episode|ep|e)[ ._-]*([0-9]{1,4})" + rangeSeparator + "(?:(episode|ep|e)[ ._-]*)?([0-9]{1,4})")
 	episodeRangeAsian      = regexp.MustCompile("(?:제|第)?[ ._-]*" + episodeNumber + "[ ._-]*" + episodeUnits + "?" + rangeSeparator + "(?:제|第)?[ ._-]*" + episodeNumber + "[ ._-]*" + episodeUnits)
 	episodeCompact         = regexp.MustCompile("(?i)(?:s[0-9]{1,3})?(?:ep|e)[0-9]{1,4}(?:ep|e)[0-9]{1,4}")
-	episodeRangeX          = regexp.MustCompile("(?i)[0-9]{1,2}x[0-9]{1,4}" + rangeSeparator + "(?:[0-9]{1,2}x)?[0-9]{1,4}")
 	seasonRangeEnglish     = regexp.MustCompile("(?i)(?:season|s)[ ._-]*" + seasonNumber + rangeSeparator + "(?:(?:season|s)[ ._-]*)?" + seasonNumber)
 	seasonRangeAsian       = regexp.MustCompile("(?:(?:제|第|시즌|シーズン)[ ._-]*)?" + seasonAsianNumber + "[ ._-]*(?:기|期|季)?" + rangeSeparator + "(?:(?:제|第|시즌|シーズン)[ ._-]*)?" + seasonAsianNumber + "[ ._-]*(?:기|期|季)")
 	seasonRangeAsianPrefix = regexp.MustCompile("(?:시즌|シーズン)[ ._-]*" + seasonAsianNumber + rangeSeparator + "(?:(?:시즌|シーズン)[ ._-]*)?" + seasonAsianNumber)
@@ -230,25 +228,18 @@ func parseEpisodeEvidence(name string) episodeEvidence {
 	s := norm.NFKC.String(name)
 	e := episodeEvidence{seasons: map[int]struct{}{}, episodes: map[int]struct{}{}, parts: map[int]struct{}{}}
 	e.seasonRange = hasASCIIExplicitRange(s, seasonRangeEnglish) || seasonRangeAsian.MatchString(s) || seasonRangeAsianPrefix.MatchString(s)
-	e.episodeRange = hasEnglishEpisodeRange(s) || episodeRangeAsian.MatchString(s) || hasASCIIExplicitRange(s, episodeCompact) || hasASCIIExplicitRange(s, episodeRangeX)
+	e.episodeRange = hasEnglishEpisodeRange(s) || episodeRangeAsian.MatchString(s) || hasASCIIExplicitRange(s, episodeCompact)
 	e.episodePack = episodeCountAsian.MatchString(s) || hasASCIIExplicitRange(s, episodeCountEnglish)
 
-	for _, re := range []*regexp.Regexp{sxeCoordinate, xCoordinate} {
-		for _, m := range re.FindAllStringSubmatchIndex(s, -1) {
-			if re == xCoordinate {
-				a, b := group(s, m, 1), group(s, m, 2)
-				// Common bare aspect ratios are technical, not 16x9 or 4x3
-				// season coordinates. Zero-padded 16x09 remains explicit.
-				if (a == "16" && b == "9") || (a == "4" && b == "3") || (a == "21" && b == "9") || (a == "32" && b == "9") {
-					continue
-				}
-			}
-			if !asciiStart(s, m[0]) || (!validEpisodeEnd(s, m[1]) && !coordinateContinuation(s, m[1])) {
-				continue
-			}
-			addExplicitNumber(e.seasons, group(s, m, 1), true)
-			addExplicitNumber(e.episodes, group(s, m, 2), false)
+	// Only explicit S/E coordinates are supported. Bare 1x02 syntax is
+	// deliberately excluded: audio/codec names such as DDP2.0.x264
+	// and technical dimensions otherwise look like episode coordinates.
+	for _, m := range sxeCoordinate.FindAllStringSubmatchIndex(s, -1) {
+		if !asciiStart(s, m[0]) || (!validEpisodeEnd(s, m[1]) && !coordinateContinuation(s, m[1])) {
+			continue
 		}
+		addExplicitNumber(e.seasons, group(s, m, 1), true)
+		addExplicitNumber(e.episodes, group(s, m, 2), false)
 	}
 	for _, re := range []*regexp.Regexp{seasonEnglish, seasonOrdinal, seasonShort} {
 		for _, m := range re.FindAllStringSubmatchIndex(s, -1) {

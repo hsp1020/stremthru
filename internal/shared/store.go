@@ -1,6 +1,7 @@
 package shared
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -235,6 +236,25 @@ func ProxyWrapLink(r *http.Request, ctx *storecontext.Context, link string, file
 		}
 	}
 	return link, nil
+}
+
+// GenerateSharedStremThruLink is only for link generation inside an outer
+// HTTP singleflight (Wrap/Torz). The first HTTP caller may disconnect while
+// another caller still needs the result. Readiness already owns a bounded
+// independent probe; give its shared waiter a bounded independent lifetime
+// as well, instead of poisoning every caller with the owner's cancellation.
+func GenerateSharedStremThruLink(r *http.Request, ctx *storecontext.Context, link string, filename string) (*store.GenerateLinkData, error) {
+	if ctx.Store.GetName() == store.StoreNamePikPak && !config.StoreContentProxy.IsEnabled(string(store.StoreNamePikPak)) {
+		workCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 6*time.Second)
+		defer cancel()
+		r = r.WithContext(workCtx)
+	}
+	return GenerateStremThruLink(r, ctx, link, filename)
+}
+
+// A canceled or expired PikPak operation is not a definitive media status.
+func IsTransientPikPakPlaybackError(name store.StoreName, err error) bool {
+	return name == store.StoreNamePikPak && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
 }
 
 func GenerateStremThruLink(r *http.Request, ctx *storecontext.Context, link string, filename string) (*store.GenerateLinkData, error) {

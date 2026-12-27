@@ -1,6 +1,7 @@
 package stremio_wrap
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +22,7 @@ type episodeRouteStore struct {
 	folder        string
 	files         []store.MagnetFile
 	add, generate int
+	generateError error
 }
 
 func (s *episodeRouteStore) GetName() store.StoreName { return store.StoreNamePikPak }
@@ -30,6 +32,9 @@ func (s *episodeRouteStore) AddMagnet(p *store.AddMagnetParams) (*store.AddMagne
 }
 func (s *episodeRouteStore) GenerateLink(p *store.GenerateLinkParams) (*store.GenerateLinkData, error) {
 	s.generate++
+	if s.generateError != nil {
+		return nil, s.generateError
+	}
 	return &store.GenerateLinkData{Link: p.Link}, nil
 }
 
@@ -61,6 +66,7 @@ func TestPikPakEpisodeResolvedHTTPRoute(t *testing.T) {
 		if seedLegacy {
 			old := strings.Join([]string{ctx.ClientIP, "pp", ctx.StoreAuthToken, hash, "0", hint, r.URL.Query().Encode()}, ":") + ":pikpak-direct-ready-v1"
 			stremLinkCache.Add(old, "https://cdn.mypikpak.com/episode-11")
+			stremLinkCache.Add(old+":episode-evidence-v1", "https://example.test/v0/store/_/static/no_matching_file.mp4")
 		}
 		w := httptest.NewRecorder()
 		handleResolvedStrem(w, r, ctx, hash, hint, 0, track)
@@ -87,6 +93,31 @@ func TestPikPakEpisodeResolvedHTTPRoute(t *testing.T) {
 	movie := run("route-movie", "tt13759970", "", false)
 	if movie.Header().Get("Location") != "https://cdn.mypikpak.com/episode-11" {
 		t.Fatal("movie regression")
+	}
+	// Exact production HBO filename and pack audio/codec punctuation.
+	s.folder = "Taxi Driver S01 KOREAN 1080p NF WEBRip DDP2 0 x264-HBO"
+	s.files = nil
+	for i := 1; i <= 3; i++ {
+		name := fmt.Sprintf("Taxi.Driver.S01E%02d.1080p.NF.WEB-DL.DDP2.0.x264-HBO[eztv.re].mkv", i)
+		s.files = append(s.files, store.MagnetFile{Idx: -1, Name: name, Path: "/" + name, Size: int64(i), Link: fmt.Sprintf("https://cdn.mypikpak.com/hbo-%02d", i)})
+	}
+	codec := run("route-codec", "tt13759970:1:2", s.files[1].Name, true)
+	if codec.Code != 302 || codec.Header().Get("Location") != "https://cdn.mypikpak.com/hbo-02" || !tagSafe {
+		t.Fatalf("codec/audio false conflict: %d %q", codec.Code, codec.Header().Get("Location"))
+	}
+	// Temporary canceled/deadline errors must not poison a subsequent replay.
+	for i, transient := range []error{context.Canceled, context.DeadlineExceeded} {
+		hash := fmt.Sprintf("route-canceled-%d", i)
+		s.generateError = transient
+		failed := run(hash, "tt13759970:1:2", s.files[1].Name, false)
+		if failed.Code != 302 || failed.Header().Get("Cache-Control") != "no-store" || !strings.Contains(failed.Header().Get("Location"), "500.mp4") {
+			t.Fatalf("transient status not marked no-store: %d %q", failed.Code, failed.Header().Get("Location"))
+		}
+		s.generateError = nil
+		resumed := run(hash, "tt13759970:1:2", s.files[1].Name, false)
+		if resumed.Header().Get("Location") != "https://cdn.mypikpak.com/hbo-02" {
+			t.Fatal("cancelled generation poisoned replay")
+		}
 	}
 	// A single explicit wrong season cannot be returned by a fallback.
 	s.files = []store.MagnetFile{{Idx: -1, Name: "Show.S04E01.mkv", Path: "/Show.S04E01.mkv", Size: 9999, Link: "https://cdn.mypikpak.com/wrong"}}

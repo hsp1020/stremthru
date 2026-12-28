@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/MunifTanjim/stremthru/core"
 	"github.com/MunifTanjim/stremthru/internal/buddy"
 	"github.com/MunifTanjim/stremthru/internal/config"
 	"github.com/MunifTanjim/stremthru/internal/kv"
@@ -52,7 +53,13 @@ func checkMagnet(r *http.Request, ctx *storecontext.Context, magnets []string, s
 
 	basicInfoByHashCh := make(chan map[string]torrent_info.BasicInfo, 1)
 	go func() {
-		data, err := torrent_info.GetBasicInfoByHash(magnets)
+		hashes := make([]string, 0, len(magnets))
+		for _, m := range magnets {
+			if magnet, err := core.ParseMagnetLink(m); err == nil && magnet.Hash != "" {
+				hashes = append(hashes, magnet.Hash)
+			}
+		}
+		data, err := torrent_info.GetBasicInfoByHash(hashes)
 		if err != nil {
 			log.Error("failed to get basic info by hashes", "error", err)
 		}
@@ -77,8 +84,10 @@ func checkMagnet(r *http.Request, ctx *storecontext.Context, magnets []string, s
 	}
 	basicInfoByHash := <-basicInfoByHashCh
 	for i := range data.Items {
-		if info, ok := basicInfoByHash[data.Items[i].Hash]; ok {
-			data.Items[i].Name = info.TorrentTitle
+		item := &data.Items[i]
+		item.Hash = strings.ToLower(item.Hash)
+		if info, ok := basicInfoByHash[item.Hash]; ok {
+			item.Name = info.TorrentTitle
 		}
 	}
 	return data, err
@@ -195,6 +204,10 @@ func listMagnets(ctx *storecontext.Context, r *http.Request) (*store.ListMagnets
 	if err == nil {
 		if data.Items == nil {
 			data.Items = []store.ListMagnetsDataItem{}
+		}
+		// lowercase before the recorder goroutine reads the items
+		for i := range data.Items {
+			data.Items[i].Hash = strings.ToLower(data.Items[i].Hash)
 		}
 		go store_util.RecordTorrentInfoFromListMagnets(ctx.Store.GetName().Code(), data.Items)
 	}

@@ -82,9 +82,6 @@ type Pool struct {
 }
 
 func (p *Pool) Id() string {
-	if p.id == "" {
-		p.id = p.config.Id()
-	}
 	return p.id
 }
 
@@ -117,6 +114,7 @@ func NewPool(config *PoolConfig) (*Pool, error) {
 
 	p := &Pool{
 		Log:     config.Log,
+		id:      config.Id(),
 		config:  config,
 		state:   PoolStateOnline,
 		closeCh: make(chan struct{}),
@@ -330,11 +328,11 @@ func (p *Pool) Acquire(ctx context.Context) (*PooledConnection, error) {
 			p.Log.Trace("Acquire - connection acquired", "provider", p.Id())
 			return conn, nil
 		} else {
+			if conn != nil {
+				conn.Destroy()
+			}
 			if isConnectionError(err) {
 				p.Log.Trace("Acquire - connection error, retrying", "error", err, "attempt", attempt+1)
-				if conn != nil {
-					conn.Destroy()
-				}
 				errs = append(errs, err)
 				continue
 			}

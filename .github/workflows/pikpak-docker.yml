@@ -65,7 +65,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .buildkit-go-cache
-          key: pikpak-go-build-v1-${{ runner.arch }}-${{ hashFiles('Dockerfile', 'go.mod', 'go.sum') }}-${{ github.sha }}
+          key: pikpak-go-build-v1-${{ runner.arch }}-${{ hashFiles('Dockerfile', 'go.mod', 'go.sum') }}
           restore-keys: |
             pikpak-go-build-v1-${{ runner.arch }}-${{ hashFiles('Dockerfile', 'go.mod', 'go.sum') }}-
       - name: Inject and extract Go compile cache

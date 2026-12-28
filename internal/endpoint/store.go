@@ -2,7 +2,6 @@ package endpoint
 
 import (
 	"context"
-	"errors"
 	"mime/multipart"
 	"net/http"
 	"strconv"
@@ -424,16 +423,6 @@ type GenerateLinkPayload struct {
 	Link string `json:"link"`
 }
 
-func tryPikPakWaitLink(ctx *storecontext.Context, lockedLink string, data *store.GenerateLinkData, err error) *store.GenerateLinkData {
-	if ctx.Store.GetName() != store.StoreNamePikPak || !errors.Is(err, shared.ErrPikPakColdMediaNotReady) || data == nil {
-		return nil
-	}
-	if waitURL, ok := shared.IssuePikPakWaitURL(ctx.StoreAuthToken, lockedLink, data.Link); ok {
-		return &store.GenerateLinkData{Link: waitURL}
-	}
-	return nil
-}
-
 func handleStoreLinkGenerate(w http.ResponseWriter, r *http.Request) {
 	if !shared.IsMethod(r, http.MethodPost) {
 		shared.ErrorMethodNotAllowed(r).Send(w, r)
@@ -449,31 +438,18 @@ func handleStoreLinkGenerate(w http.ResponseWriter, r *http.Request) {
 
 	ctx := storecontext.Get(r)
 	defer shared.BeginPikPakPlayback(r, ctx, "api_generate_link")()
-	link, err := shared.GenerateStoreAPIStremThruLink(r, ctx, payload.Link, "")
-	waitIssued := false
-	if waitLink := tryPikPakWaitLink(ctx, payload.Link, link, err); waitLink != nil {
-		link = waitLink
-		err = nil
-		waitIssued = true
-		ctx.PlaybackTiming.SetOutcome("wait_url")
-		w.Header().Set("Cache-Control", "private, no-store")
-	}
-	if ctx.Store.GetName() == store.StoreNamePikPak && errors.Is(err, shared.ErrPikPakMediaNotReady) {
-		// Store API clients (including AIOStreams) map TIMEOUT to the
-		// downloading notice. Do not convert unrelated failures or retry here.
-		link = nil
-		err = &server.LegacyError{
-			Type:       server.LegacyErrorTypeStore,
-			Code:       "TIMEOUT",
-			Msg:        shared.ErrPikPakMediaNotReady.Error(),
-			StatusCode: http.StatusRequestTimeout,
-			StoreName:  string(store.StoreNamePikPak),
+	link, err := shared.GenerateStremThruLink(r, ctx, payload.Link, "")
+	err = shared.PikPakPlaybackAPIError(ctx.Store.GetName(), err)
+	if err == nil && link != nil {
+		if shared.IsPikPakWaitURL(link.Link) {
+			ctx.PlaybackTiming.SetOutcome("wait_url")
+			w.Header().Set("Cache-Control", "private, no-store")
+		} else {
+			ctx.PlaybackTiming.SetOutcome("link_ready")
+			go torz.TryQueueMediaInfoProbe(ctx, payload.Link, link)
 		}
 	}
-	if err == nil && link != nil && !waitIssued {
-		ctx.PlaybackTiming.SetOutcome("link_ready")
-		go torz.TryQueueMediaInfoProbe(ctx, payload.Link, link)
-	}
+
 	SendResponse(w, r, 200, link, err)
 }
 

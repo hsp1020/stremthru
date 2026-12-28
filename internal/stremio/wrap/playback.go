@@ -86,7 +86,7 @@ func handleResolvedStrem(w http.ResponseWriter, r *http.Request, ctx *Ctx, magne
 
 	cacheKey := strings.Join([]string{ctx.ClientIP, string(storeCode), ctx.StoreAuthToken, magnetHash, strconv.Itoa(fileIdx), fileName, query.Encode()}, ":")
 	if storeCode == store.StoreCodePikPak && !config.StoreContentProxy.IsEnabled(string(store.StoreNamePikPak)) {
-		cacheKey += ":pikpak-direct-ready-v1"
+		cacheKey += ":pikpak-direct-ready-v2"
 	}
 
 	cacheKey += stremio_shared.PikPakEpisodeCacheSuffix(storeCode, query.Get("sid"))
@@ -250,7 +250,9 @@ func handleResolvedStrem(w http.ResponseWriter, r *http.Request, ctx *Ctx, magne
 			}, err
 		}
 
-		stremLinkCache.Add(cacheKey, glRes.Link)
+		if !shared.IsPikPakWaitURL(glRes.Link) {
+			stremLinkCache.Add(cacheKey, glRes.Link)
+		}
 
 		if storeCode == store.StoreCodeTorBox {
 			torrent_stream.QueueMediaInfoProbe(magnet.Hash, file.GetPath(), glRes.Link)
@@ -283,6 +285,9 @@ func handleResolvedStrem(w http.ResponseWriter, r *http.Request, ctx *Ctx, magne
 		return
 	}
 
+	if shared.IsPikPakWaitURL(strem.link) {
+		w.Header().Set("Cache-Control", "private, no-store")
+	}
 	shared.MarkPikPakRedirect(r, &ctx.Context, strem.link, false)
 	log.Debug("redirecting to stream link")
 	http.Redirect(w, r, strem.link, http.StatusFound)

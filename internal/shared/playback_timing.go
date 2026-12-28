@@ -37,6 +37,8 @@ func MarkPikPakRedirect(r *http.Request, ctx *storecontext.Context, link string,
 	// Do not report a static status clip as a successful media link.
 	if u, err := url.Parse(link); err != nil || u.Scheme == "" || u.Host == "" {
 		t.SetOutcome("invalid_redirect")
+	} else if IsPikPakWaitURL(link) {
+		t.SetOutcome("wait_url")
 	} else if strings.Contains(u.Path, "/v0/store/_/static/") {
 		t.SetOutcome("status_video")
 	}

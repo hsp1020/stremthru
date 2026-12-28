@@ -83,8 +83,8 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	cacheKey := strings.Join([]string{ctx.ClientIP, idr.getStoreCode(), ctx.StoreAuthToken, url}, ":")
-	if idr.getStoreCode() == string(store.StoreCodePikPak) && !config.StoreContentProxy.IsEnabled(string(store.StoreNamePikPak)) {
-		cacheKey += ":pikpak-direct-ready-v1"
+	if ctx.Store.GetName() == store.StoreNamePikPak && !config.StoreContentProxy.IsEnabled(string(store.StoreNamePikPak)) {
+		cacheKey += ":pikpak-direct-ready-v2"
 	}
 
 	stremLink := ""
@@ -200,7 +200,11 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		stremLinkCache.Add(cacheKey, stLink)
+		if shared.IsPikPakWaitURL(stLink) {
+			w.Header().Set("Cache-Control", "private, no-store")
+		} else {
+			stremLinkCache.Add(cacheKey, stLink)
+		}
 		shared.MarkPikPakRedirect(r, &ctx.Context, stLink, false)
 		http.Redirect(w, r, stLink, http.StatusFound)
 	} else {
@@ -217,11 +221,15 @@ func handleStrem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if idr.folderID == "" {
+		if idr.folderID == "" && !shared.IsPikPakWaitURL(stLink.Link) {
 			go torz.TryQueueMediaInfoProbe(&ctx.Context, url, stLink)
 		}
 
-		stremLinkCache.Add(cacheKey, stLink.Link)
+		if shared.IsPikPakWaitURL(stLink.Link) {
+			w.Header().Set("Cache-Control", "private, no-store")
+		} else {
+			stremLinkCache.Add(cacheKey, stLink.Link)
+		}
 		shared.MarkPikPakRedirect(r, &ctx.Context, stLink.Link, false)
 		http.Redirect(w, r, stLink.Link, http.StatusFound)
 	}

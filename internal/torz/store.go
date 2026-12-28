@@ -338,25 +338,19 @@ func handleStoreTorzLinkGenerate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := storecontext.Get(r)
-
-	params := &store.GenerateLinkParams{
-		Link:     payload.Link,
-		ClientIP: ctx.ClientIP,
-	}
-	params.APIKey = ctx.StoreAuthToken
-	data, err := ctx.Store.GenerateLink(params)
+	defer shared.BeginPikPakPlayback(r, ctx, "api_torz_generate_link")()
+	data, err := shared.GenerateStremThruLink(r, ctx, payload.Link, "")
 	if err != nil {
-		server.SendError(w, r, err)
+		server.SendError(w, r, shared.PikPakPlaybackAPIError(ctx.Store.GetName(), err))
 		return
 	}
-
-	data.Link, err = shared.ProxyWrapLink(r, ctx, data.Link, "")
-	if err != nil {
-		server.SendError(w, r, err)
-		return
+	if shared.IsPikPakWaitURL(data.Link) {
+		ctx.PlaybackTiming.SetOutcome("wait_url")
+		w.Header().Set("Cache-Control", "private, no-store")
+	} else {
+		ctx.PlaybackTiming.SetOutcome("link_ready")
+		go TryQueueMediaInfoProbe(ctx, payload.Link, data)
 	}
-
-	go TryQueueMediaInfoProbe(ctx, payload.Link, data)
 
 	server.SendData(w, r, 200, data)
 }

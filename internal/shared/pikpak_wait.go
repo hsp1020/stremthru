@@ -35,8 +35,8 @@ const (
 	pikPakWaitTokenRequests   = 4
 )
 
-// The Store API cold-only wait route defaults on; explicit false restores
-// the immediate downloading notice without touching the other routes.
+// The cold-only wait route defaults on for direct PikPak playback; explicit
+// false restores the existing immediate downloading notice or typed API error.
 func PikPakWaitEnabled() bool {
 	return !strings.EqualFold(strings.TrimSpace(os.Getenv("STREMTHRU_PIKPAK_WAIT_URL")), "false")
 }
@@ -413,6 +413,12 @@ func pikPakWaitBase() *url.URL {
 
 // A new capability can only be minted by the authenticated Store API handler
 // from its own confirmed generated URL. The playback route accepts no URL.
+// Wait capabilities are process-local and must never enter a durable playback cache.
+func IsPikPakWaitURL(link string) bool {
+	u, err := url.Parse(link)
+	return err == nil && strings.HasPrefix(u.Path, pikPakWaitPath)
+}
+
 func IssuePikPakWaitURL(account, lockedLink, signedLink string) (string, bool) {
 	if !PikPakWaitEnabled() || config.StoreContentProxy.IsEnabled("pikpak") {
 		return "", false

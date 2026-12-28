@@ -196,14 +196,14 @@ func (g *pikPakReadinessGate) check(ctx context.Context, client *http.Client, ac
 	}
 }
 
-func checkPikPakPlaybackReady(r *http.Request, ctx *storecontext.Context, lockedLink string, data *store.GenerateLinkData, storeAPI bool) error {
+func checkPikPakPlaybackReady(r *http.Request, ctx *storecontext.Context, lockedLink string, data *store.GenerateLinkData) error {
 	t := ctx.PlaybackTiming
 	source := t.Source()
 	fresh := data.PikPakFreshSave || source == "new_save"
 	log := server.GetReqCtx(r).Log
 	done := t.Stage("cdn_readiness")
 	defer done()
-	return pikPakReadiness.check(r.Context(), pikPakProbeHTTP, ctx.StoreAuthToken, lockedLink, data.Link, fresh || storeAPI, pikPakRequestedStart(r.Header.Get("Range")), 100*time.Millisecond, func(sample string, attempt int, p pikPakProbeResult) {
+	return pikPakReadiness.check(r.Context(), pikPakProbeHTTP, ctx.StoreAuthToken, lockedLink, data.Link, true, pikPakRequestedStart(r.Header.Get("Range")), 100*time.Millisecond, func(sample string, attempt int, p pikPakProbeResult) {
 		fields := []any{"source", source, "link_cache_hit", false, "fresh_save_candidate", fresh, "sample", sample, "mode", "readiness", "attempt", attempt}
 		log.Info("PikPak CDN probe", append(fields, p.fields()...)...)
 	})

@@ -14,6 +14,7 @@ import (
 	"github.com/MunifTanjim/stremthru/core"
 	"github.com/MunifTanjim/stremthru/internal/cache"
 	"github.com/MunifTanjim/stremthru/internal/config"
+	"github.com/MunifTanjim/stremthru/internal/server"
 	storecontext "github.com/MunifTanjim/stremthru/internal/store/context"
 	"github.com/MunifTanjim/stremthru/internal/util"
 	"github.com/MunifTanjim/stremthru/store"
@@ -258,16 +259,6 @@ func IsTransientPikPakPlaybackError(name store.StoreName, err error) bool {
 }
 
 func GenerateStremThruLink(r *http.Request, ctx *storecontext.Context, link string, filename string) (*store.GenerateLinkData, error) {
-	return generateStremThruLink(r, ctx, link, filename, false)
-}
-
-// Only the direct Store API can transform the existing readiness sentinel into
-// an opaque wait URL. Stremio Addon and other callers preserve their old result.
-func GenerateStoreAPIStremThruLink(r *http.Request, ctx *storecontext.Context, link string, filename string) (*store.GenerateLinkData, error) {
-	return generateStremThruLink(r, ctx, link, filename, true)
-}
-
-func generateStremThruLink(r *http.Request, ctx *storecontext.Context, link string, filename string, storeAPI bool) (*store.GenerateLinkData, error) {
 	params := &store.GenerateLinkParams{}
 	ctx.BindPlaybackTiming(&params.Ctx)
 	params.APIKey = ctx.StoreAuthToken
@@ -282,9 +273,11 @@ func generateStremThruLink(r *http.Request, ctx *storecontext.Context, link stri
 	}
 
 	if ctx.PlaybackTiming != nil && ctx.Store.GetName() == store.StoreNamePikPak && !config.StoreContentProxy.IsEnabled(string(store.StoreNamePikPak)) {
-		if err := checkPikPakPlaybackReady(r, ctx, link, data, storeAPI); err != nil {
-			if storeAPI && PikPakWaitEnabled() && errors.Is(err, ErrPikPakColdMediaNotReady) {
-				return data, err
+		if err := checkPikPakPlaybackReady(r, ctx, link, data); err != nil {
+			if errors.Is(err, ErrPikPakColdMediaNotReady) {
+				if waitURL, ok := IssuePikPakWaitURL(ctx.StoreAuthToken, link, data.Link); ok {
+					return &store.GenerateLinkData{Link: waitURL}, nil
+				}
 			}
 			return nil, err
 		}
@@ -294,8 +287,22 @@ func generateStremThruLink(r *http.Request, ctx *storecontext.Context, link stri
 	if err != nil {
 		return nil, err
 	}
-
 	return data, nil
+}
+
+// API clients use a typed 408; native player routes translate the same sentinel
+// to the downloading notice without passing an HTTP error to a media player.
+func PikPakPlaybackAPIError(name store.StoreName, err error) error {
+	if name == store.StoreNamePikPak && errors.Is(err, ErrPikPakMediaNotReady) {
+		return &server.LegacyError{
+			Type:       server.LegacyErrorTypeStore,
+			Code:       "TIMEOUT",
+			Msg:        ErrPikPakMediaNotReady.Error(),
+			StatusCode: http.StatusRequestTimeout,
+			StoreName:  string(store.StoreNamePikPak),
+		}
+	}
+	return err
 }
 
 const proxyLinkTokenCacheLifetime = 30 * time.Minute

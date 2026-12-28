@@ -364,11 +364,7 @@ func (s *StoreClient) refreshDrive(ctx Ctx) (*driveIndex, error) {
 	if full {
 		cursor = ""
 	}
-	timeout := 45 * time.Second
-	if full {
-		timeout = 60 * time.Second
-	}
-	deadline, cancel := context.WithTimeout(context.WithoutCancel(ctx.GetContext()), timeout)
+	deadline, cancel := context.WithTimeout(context.WithoutCancel(ctx.GetContext()), 60*time.Second)
 	defer cancel()
 	ctx.Context = deadline
 	start := time.Now()

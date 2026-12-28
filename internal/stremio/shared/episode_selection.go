@@ -132,9 +132,8 @@ func resolveEpisodeFile(folder string, files []store.File, sid, hint string, pat
 		}
 		all = append(all, episodeCandidate{file: f, evidence: e, season: -1})
 	}
-	// First establish season evidence, so Korean Part/부 only contributes
-	// when it has an unambiguous season in an actual file context.
-	partNumbers := map[int]struct{}{}
+	// Establish season evidence independently of episode labels. The requested
+	// IMDb season is only usable when no folder/file season contradicts it.
 	for i := range all {
 		c := &all[i]
 		e := c.evidence
@@ -168,9 +167,6 @@ func resolveEpisodeFile(folder string, files []store.File, sid, hint string, pat
 		if rootKnown && rootSeason != season && !direct && !localKnown {
 			c.positiveConflict = true
 		}
-		if n, ok := uniqueNumber(e.parts); ok && len(e.episodes) == 0 && c.seasonKnown && !c.requestedSeasonContext && c.season == season && !e.episodeRange && !e.episodePack && !c.positiveConflict {
-			partNumbers[n] = struct{}{}
-		}
 	}
 	confirmed := []episodeCandidate{}
 	for i := range all {
@@ -178,15 +174,12 @@ func resolveEpisodeFile(folder string, files []store.File, sid, hint string, pat
 		e := c.evidence
 		n, known := uniqueNumber(e.episodes)
 		if len(e.episodes) == 0 {
-			// A bare 1부 may be a part rather than an episode. Direct season
-			// evidence or a coherent multi-file part-number sequence plus a
-			// verified season is required before treating it as an episode.
-			_, directSeason := uniqueNumber(e.seasons)
-			if part, ok := uniqueNumber(e.parts); ok && c.seasonKnown && !c.requestedSeasonContext && (directSeason || len(partNumbers) > 1) {
-				n, known = part, true
-			}
+			// For an IMDb series, Korean 부 is an alternate episode label.
+			// An explicit episode (e.g. 1회 2부) always takes precedence;
+			// the same season and contradiction checks apply to 부 as 화/회.
+			n, known = uniqueNumber(e.parts)
 		}
-		if e.episodeRange || e.episodePack || len(e.episodes) > 1 {
+		if e.episodeRange || e.episodePack || len(e.episodes) > 1 || (len(e.episodes) == 0 && len(e.parts) > 1) {
 			c.positiveConflict = true
 			continue
 		}

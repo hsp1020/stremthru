@@ -32,10 +32,10 @@ const (
 var (
 	// Coordinates are processed before stand-alone episode markers so S01E01
 	// can be parsed without permissive bare-digit/technical-number guessing.
-	sxeCoordinate          = regexp.MustCompile("(?i)s[ ._-]*([0-9]{1,3})[ ._-]*e(?:p)?[ ._-]*([0-9]{1,4})")
+	sxeCoordinate          = regexp.MustCompile("(?i)ss?[ ._-]*([0-9]{1,3})[ ._-]*e(?:p)?[ ._-]*([0-9]{1,4})")
 	seasonEnglish          = regexp.MustCompile("(?i)season[ ._-]*(" + seasonNumber + ")")
 	seasonOrdinal          = regexp.MustCompile("(?i)(" + seasonNumber + ")[ ._-]+season")
-	seasonShort            = regexp.MustCompile("(?i)s[ ._-]*([0-9]{1,3})")
+	seasonShort            = regexp.MustCompile("(?i)ss?[ ._-]*([0-9]{1,3})")
 	seasonAsianPrefix      = regexp.MustCompile("(?:시즌|シーズン)[ ._-]*(" + seasonAsianNumber + ")")
 	seasonAsianSuffix      = regexp.MustCompile("(?:제|第)?[ ._-]*(" + seasonAsianNumber + ")[ ._-]*(기|期|季)")
 	episodeEnglish         = regexp.MustCompile("(?i)(?:episode|ep|e)[ ._-]*([0-9]{1,4})")
@@ -43,10 +43,10 @@ var (
 	episodeAsianSuffix     = regexp.MustCompile("(?:제|第)?[ ._-]*(" + episodeNumber + ")[ ._-]*(화|회|부|편|話|话|集)")
 	episodeOfTotal         = regexp.MustCompile("(?i)([0-9]{1,4})[ ._]+(?:of|из)[ ._]+([0-9]{1,4})")
 	seasonKoreanCoordinate = regexp.MustCompile("(?:시즌|シーズン)[ ._-]*(" + seasonAsianNumber + ")[ ._-]*(?:회|화|부|편|에피소드)[ ._-]*(" + episodeNumber + ")")
-	episodeRangeEnglish    = regexp.MustCompile("(?i)(?:s[ ._-]*[0-9]{1,3}[ ._-]*)?(?:episode|ep|e)[ ._-]*([0-9]{1,4})" + rangeSeparator + "(?:(episode|ep|e)[ ._-]*)?([0-9]{1,4})")
+	episodeRangeEnglish    = regexp.MustCompile("(?i)(?:ss?[ ._-]*[0-9]{1,3}[ ._-]*)?(?:episode|ep|e)[ ._-]*([0-9]{1,4})" + rangeSeparator + "(?:(episode|ep|e)[ ._-]*)?([0-9]{1,4})")
 	episodeRangeAsian      = regexp.MustCompile("(?:제|第)?[ ._-]*" + episodeNumber + "[ ._-]*" + episodeUnits + "?" + rangeSeparator + "(?:제|第)?[ ._-]*" + episodeNumber + "[ ._-]*" + episodeUnits)
-	episodeCompact         = regexp.MustCompile("(?i)(?:s[0-9]{1,3})?(?:ep|e)[0-9]{1,4}(?:ep|e)[0-9]{1,4}")
-	seasonRangeEnglish     = regexp.MustCompile("(?i)(?:season|s)[ ._-]*" + seasonNumber + rangeSeparator + "(?:(?:season|s)[ ._-]*)?" + seasonNumber)
+	episodeCompact         = regexp.MustCompile("(?i)(?:ss?[0-9]{1,3})?(?:ep|e)[0-9]{1,4}(?:ep|e)[0-9]{1,4}")
+	seasonRangeEnglish     = regexp.MustCompile("(?i)(?:season|ss?)[ ._-]*" + seasonNumber + rangeSeparator + "(?:(?:season|ss?)[ ._-]*)?" + seasonNumber)
 	seasonRangeAsian       = regexp.MustCompile("(?:(?:제|第|시즌|シーズン)[ ._-]*)?" + seasonAsianNumber + "[ ._-]*(?:기|期|季)?" + rangeSeparator + "(?:(?:제|第|시즌|シーズン)[ ._-]*)?" + seasonAsianNumber + "[ ._-]*(?:기|期|季)")
 	seasonRangeAsianPrefix = regexp.MustCompile("(?:시즌|シーズン)[ ._-]*" + seasonAsianNumber + rangeSeparator + "(?:(?:시즌|シーズン)[ ._-]*)?" + seasonAsianNumber)
 	episodeCountAsian      = regexp.MustCompile("(?:全|총|전|전체)[ ._-]*" + episodeNumber + "[ ._-]*" + episodeUnits + "|" + episodeNumber + "[ ._-]*(?:부작|集全|話全|话全)")

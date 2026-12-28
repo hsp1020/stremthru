@@ -1,4 +1,4 @@
-package stremio_shared
+package episode
 
 import (
 	"path"

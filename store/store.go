@@ -330,6 +330,9 @@ type GenerateLinkData struct {
 	Link            string `json:"link"`
 	LinkId          string `json:"-"`
 	PikPakFreshSave bool   `json:"-"`
+	PikPakFolderID  string `json:"-"`
+	PikPakRootID    string `json:"-"`
+	PikPakFileID    string `json:"-"`
 }
 
 type GenerateLinkParams struct {

@@ -275,7 +275,7 @@ func GenerateStremThruLink(r *http.Request, ctx *storecontext.Context, link stri
 	if ctx.PlaybackTiming != nil && ctx.Store.GetName() == store.StoreNamePikPak && !config.StoreContentProxy.IsEnabled(string(store.StoreNamePikPak)) {
 		if err := checkPikPakPlaybackReady(r, ctx, link, data); err != nil {
 			if errors.Is(err, ErrPikPakColdMediaNotReady) {
-				if waitURL, ok := IssuePikPakWaitURL(ctx.StoreAuthToken, link, data.Link); ok {
+				if waitURL, ok := IssuePikPakWaitURL(ctx.StoreAuthToken, link, data.Link, pikPakFolderWakeCallback(ctx, data)); ok {
 					return &store.GenerateLinkData{Link: waitURL}, nil
 				}
 			}

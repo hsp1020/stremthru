@@ -79,9 +79,14 @@ func pikPakColdWakeEnabled() bool {
 
 // Wake GET never consumes media bytes, even if the response is HTTP 200.
 func coldWake(ctx context.Context, client *http.Client, link string) (status int, result string) {
+	status, result, _ = coldWakeWithRetryAfter(ctx, client, link)
+	return
+}
+
+func coldWakeWithRetryAfter(ctx context.Context, client *http.Client, link string) (status int, result, retryAfter string) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
 	if err != nil {
-		return 0, "request_error"
+		return 0, "request_error", ""
 	}
 	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := client.Do(req)
@@ -90,17 +95,18 @@ func coldWake(ctx context.Context, client *http.Client, link string) (status int
 	}
 	if err != nil {
 		if ctx.Err() != nil {
-			return 0, "timeout"
+			return 0, "timeout", ""
 		}
-		return 0, "request_error"
+		return 0, "request_error", ""
 	}
 	status = resp.StatusCode
+	retryAfter = resp.Header.Get("Retry-After")
 	storageClass, description := coldHeaderValues(resp.Header)
 	if storageClass != "" || description != "" {
-		return status, "cold"
+		return status, "cold", retryAfter
 	}
 	if status >= 200 && status < 300 {
-		return status, "sent"
+		return status, "sent", retryAfter
 	}
-	return status, "http_status"
+	return status, "http_status", retryAfter
 }

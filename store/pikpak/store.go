@@ -50,6 +50,7 @@ type StoreClient struct {
 	pendingPartialTasks cache.Cache[Task]
 	partialAddFlights   singleflight.Group
 	freshSaves          cache.Cache[bool]
+	folderWake          *folderWakeCoordinator
 	driveIndexes        *driveIndexes
 }
 
@@ -79,6 +80,7 @@ func NewStoreClient(config *StoreClientConfig) *StoreClient {
 	c.partialAvailability = newPartialResourceAvailability(c.availability.slots)
 	c.pendingPartialTasks = cache.NewLRUCache[Task](&cache.CacheConfig{Name: "store:pikpak:pendingPartialTasks", MaxSize: 1024, Lifetime: 30 * time.Minute})
 	c.driveIndexes = newDriveIndexes()
+	c.folderWake = newFolderWakeCoordinator()
 	c.freshSaves = cache.NewLRUCache[bool](&cache.CacheConfig{Name: "store:pikpak:freshSaves", Lifetime: 10 * time.Minute, MaxSize: 32768})
 
 	return c
@@ -182,13 +184,17 @@ func (s *StoreClient) invalidateFile(ctx Ctx, hash, id string) {
 // Traverse every page. A repeated token is an upstream failure, not a partial
 // successful result. The same code serves root, My Pack and nested folders.
 func (s *StoreClient) listAllFiles(ctx Ctx, parentID string) ([]File, error) {
+	return s.listAllFilesFiltered(ctx, parentID, map[string]map[string]any{"trashed": {"eq": false}, "phase": {"eq": FilePhaseComplete}})
+}
+
+func (s *StoreClient) listAllFilesFiltered(ctx Ctx, parentID string, filters map[string]map[string]any) ([]File, error) {
 	files := []File{}
 	seen := map[string]bool{}
 	pageToken := ""
 	for {
 		res, err := s.client.ListFiles(&ListFilesParams{
 			Ctx: ctx, ParentId: parentID, Limit: 500, PageToken: pageToken,
-			Filters: map[string]map[string]any{"trashed": {"eq": false}, "phase": {"eq": FilePhaseComplete}},
+			Filters: filters,
 		})
 		if err != nil {
 			return nil, err
@@ -535,6 +541,11 @@ func (s *StoreClient) GenerateLink(params *store.GenerateLinkParams) (*store.Gen
 	data := &store.GenerateLinkData{
 		Link:            res.Data.Medias[0].Link.URL,
 		PikPakFreshSave: recent || (rootId != "" && s.freshSaves.Has(s.getCacheKey(ctx, "root:"+rootId))),
+	}
+	if res.Data.Id == fileId && !res.Data.Trashed && res.Data.Kind == FileKindFile && res.Data.Phase == FilePhaseComplete {
+		data.PikPakFolderID = res.Data.ParentId
+		data.PikPakRootID = rootId
+		data.PikPakFileID = res.Data.Id
 	}
 	return data, nil
 }

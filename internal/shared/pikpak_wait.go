@@ -64,6 +64,7 @@ type pikPakWaitEntry struct {
 	ready                      bool
 	wakeSent                   bool
 	round                      *pikPakWaitRound
+	onWake                     func()
 }
 
 // Bounded in-memory capabilities: the bearer is cryptographically random,
@@ -159,7 +160,11 @@ func pikPakWaitExpiry(u *url.URL, now time.Time) (time.Time, bool) {
 	return expires, expires.Sub(now) >= pikPakWaitMinTTL
 }
 
-func (g *pikPakWaitRegistry) issue(account, file, link string) (string, bool) {
+func (g *pikPakWaitRegistry) issue(account, file, link string, onWake ...func()) (string, bool) {
+	var start func()
+	if len(onWake) > 0 {
+		start = onWake[0]
+	}
 	u, ok := validPikPakWaitLink(link)
 	if !ok || account == "" || file == "" {
 		return "", false
@@ -179,6 +184,9 @@ func (g *pikPakWaitRegistry) issue(account, file, link string) (string, bool) {
 			e.wakeSent = false
 		}
 		e.ready = false
+		if !e.wakeSent && start != nil {
+			e.onWake = start
+		}
 		return e.token, true
 	}
 	if len(g.entries) >= pikPakWaitEntries || g.accountEntries[account] >= pikPakWaitAccountEntries {
@@ -193,7 +201,7 @@ func (g *pikPakWaitRegistry) issue(account, file, link string) (string, bool) {
 	if _, exists := g.entries[key]; exists {
 		return "", false
 	}
-	e := &pikPakWaitEntry{token: token, account: account, file: file, link: link, expires: expires}
+	e := &pikPakWaitEntry{token: token, account: account, file: file, link: link, expires: expires, onWake: start}
 	g.entries[key] = e
 	g.byFile[file] = e
 	g.accountEntries[account]++
@@ -249,7 +257,12 @@ func (g *pikPakWaitRegistry) resolve(ctx context.Context, token, rangeHeader str
 		if shouldWake {
 			e.wakeSent = true
 		}
-		go g.run(workCtx, e, round, pikPakRequestedStart(rangeHeader), shouldWake)
+		var start func()
+		if shouldWake {
+			start = e.onWake
+			e.onWake = nil
+		}
+		go g.run(workCtx, e, round, pikPakRequestedStart(rangeHeader), shouldWake, start)
 	} else if round.waiters >= pikPakWaitTokenRequests {
 		g.mu.Unlock()
 		return "", PikPakWaitTimedOut
@@ -287,7 +300,7 @@ func (g *pikPakWaitRegistry) resolve(ctx context.Context, token, rangeHeader str
 
 var pikPakWaitLog = logger.Scoped("pikpak:cold-wait")
 
-func (g *pikPakWaitRegistry) run(ctx context.Context, e *pikPakWaitEntry, round *pikPakWaitRound, start int64, shouldWake bool) {
+func (g *pikPakWaitRegistry) run(ctx context.Context, e *pikPakWaitEntry, round *pikPakWaitRound, start int64, shouldWake bool, onWake func()) {
 	defer round.cancel()
 	started := time.Now()
 	attempts := 0
@@ -295,6 +308,9 @@ func (g *pikPakWaitRegistry) run(ctx context.Context, e *pikPakWaitEntry, round 
 		wakeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		g.wake(wakeCtx, e.link)
 		cancel()
+		if onWake != nil {
+			onWake()
+		}
 	}
 	ready := false
 	for ctx.Err() == nil {
@@ -419,7 +435,7 @@ func IsPikPakWaitURL(link string) bool {
 	return err == nil && strings.HasPrefix(u.Path, pikPakWaitPath)
 }
 
-func IssuePikPakWaitURL(account, lockedLink, signedLink string) (string, bool) {
+func IssuePikPakWaitURL(account, lockedLink, signedLink string, onWake ...func()) (string, bool) {
 	if !PikPakWaitEnabled() || config.StoreContentProxy.IsEnabled("pikpak") {
 		return "", false
 	}
@@ -431,7 +447,7 @@ func IssuePikPakWaitURL(account, lockedLink, signedLink string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	token, ok := pikPakWait.issue(accountKey, fileKey, signedLink)
+	token, ok := pikPakWait.issue(accountKey, fileKey, signedLink, onWake...)
 	if !ok {
 		return "", false
 	}

@@ -15,9 +15,14 @@ const (
 	resourceLookupRecoveryWindows = 2
 )
 
-// Each resource lookup endpoint has its own adaptive limiter shared by all
-// search batches on this store client. Authentication/playback do not use it.
+// Each operation has independent limits and measured feedback. Resource
+// availability and background folder wake never share limiter state.
+type resourceLimiterSettings struct {
+	max, min, window, recoveryWindows int
+	logMessage                        string
+}
 type resourceLimiter struct {
+	settings                              resourceLimiterSettings
 	mu                                    sync.Mutex
 	active, limit                         int
 	changed                               chan struct{}
@@ -29,7 +34,11 @@ type resourceLimiter struct {
 }
 
 func newResourceLimiter() *resourceLimiter {
-	return &resourceLimiter{limit: resourceLookupWorkers, changed: make(chan struct{})}
+	return newConfiguredResourceLimiter(resourceLimiterSettings{resourceLookupWorkers, resourceLookupMinWorkers, resourceLookupWindow, resourceLookupRecoveryWindows, "resource availability concurrency changed"})
+}
+
+func newConfiguredResourceLimiter(settings resourceLimiterSettings) *resourceLimiter {
+	return &resourceLimiter{settings: settings, limit: settings.max, changed: make(chan struct{})}
 }
 
 func (l *resourceLimiter) acquire(ctx context.Context) (uint64, bool) {
@@ -102,7 +111,7 @@ func (l *resourceLimiter) resetWindow() {
 
 func (l *resourceLimiter) resize(limit int, reason string) {
 	if l.limit != limit {
-		log.Info("resource availability concurrency changed", "previous", l.limit, "limit", limit, "reason", reason)
+		log.Info(l.settings.logMessage, "previous", l.limit, "limit", limit, "reason", reason)
 	}
 	l.limit = limit
 	l.epoch++
@@ -138,7 +147,7 @@ func (l *resourceLimiter) release(epoch uint64, duration time.Duration, success,
 	if retryAfter > 0 {
 		// Concurrent 429s in the same cooldown do not halve the limit repeatedly.
 		if !now.Before(l.cooldown) {
-			l.resize(max(resourceLookupMinWorkers, l.limit/2), "http_429")
+			l.resize(max(l.settings.min, l.limit/2), "http_429")
 		}
 		if until := now.Add(retryAfter); until.After(l.cooldown) {
 			l.cooldown = until
@@ -155,7 +164,7 @@ func (l *resourceLimiter) release(epoch uint64, duration time.Duration, success,
 	} else {
 		l.failed++
 	}
-	if l.samples < resourceLookupWindow {
+	if l.samples < l.settings.window {
 		return
 	}
 
@@ -167,7 +176,7 @@ func (l *resourceLimiter) release(epoch uint64, duration time.Duration, success,
 	// Relative latency change avoids penalizing a naturally slower network.
 	slow := l.baseline > 0 && mean >= 2*l.baseline && mean-l.baseline >= 250*time.Millisecond
 	if l.failed*5 >= l.samples {
-		l.resize(max(resourceLookupMinWorkers, l.limit/2), "errors")
+		l.resize(max(l.settings.min, l.limit/2), "errors")
 		return
 	}
 	if slow {
@@ -175,7 +184,7 @@ func (l *resourceLimiter) release(epoch uint64, duration time.Duration, success,
 		l.healthy = 0
 		l.resetWindow()
 		if l.slowWindows >= 2 {
-			l.resize(max(resourceLookupMinWorkers, l.limit/2), "latency")
+			l.resize(max(l.settings.min, l.limit/2), "latency")
 		}
 		return
 	}
@@ -193,8 +202,8 @@ func (l *resourceLimiter) release(epoch uint64, duration time.Duration, success,
 		l.healthy = 0
 	}
 	l.resetWindow()
-	if l.limit < resourceLookupWorkers && l.healthy >= resourceLookupRecoveryWindows {
-		l.resize(min(resourceLookupWorkers, l.limit+max(1, l.limit/4)), "recovered")
+	if l.limit < l.settings.max && l.healthy >= l.settings.recoveryWindows {
+		l.resize(min(l.settings.max, l.limit+max(1, l.limit/4)), "recovered")
 	}
 }
 

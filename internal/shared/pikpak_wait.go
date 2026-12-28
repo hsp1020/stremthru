@@ -238,6 +238,8 @@ func (g *pikPakWaitRegistry) resolve(ctx context.Context, token, rangeHeader str
 			g.mu.Unlock()
 			return "", PikPakWaitTimedOut
 		}
+		// Restoration owns its deadline and survives HTTP disconnects so a
+		// subsequent request can join the same round without another wake.
 		workCtx, cancel := context.WithTimeout(context.Background(), min(g.maxWait, e.expires.Sub(now)))
 		round = &pikPakWaitRound{done: make(chan struct{}), cancel: cancel}
 		e.round = round
@@ -248,7 +250,7 @@ func (g *pikPakWaitRegistry) resolve(ctx context.Context, token, rangeHeader str
 			e.wakeSent = true
 		}
 		go g.run(workCtx, e, round, pikPakRequestedStart(rangeHeader), shouldWake)
-	} else if round.waiters == 0 || round.waiters >= pikPakWaitTokenRequests {
+	} else if round.waiters >= pikPakWaitTokenRequests {
 		g.mu.Unlock()
 		return "", PikPakWaitTimedOut
 	}
@@ -263,9 +265,6 @@ func (g *pikPakWaitRegistry) resolve(ctx context.Context, token, rangeHeader str
 		round.waiters--
 		g.requests--
 		decrement(g.accountRequests, e.account)
-		if round.waiters == 0 && e.round == round {
-			round.cancel()
-		}
 	}()
 	select {
 	case <-ctx.Done():

@@ -16,6 +16,7 @@ import (
 	"github.com/MunifTanjim/stremthru/internal/util"
 	"github.com/MunifTanjim/stremthru/store"
 	"github.com/MunifTanjim/stremthru/store/stats"
+	"golang.org/x/sync/singleflight"
 )
 
 var (
@@ -37,16 +38,19 @@ type StoreClientConfig struct {
 }
 
 type StoreClient struct {
-	Name             store.StoreName
-	client           *APIClient
-	listMagnetsCache cache.Cache[[]store.ListMagnetsDataItem]
-	listFilesCache   cache.Cache[[]File]
-	myPackIDCache    cache.Cache[string]
-	fileIDByHash     cache.Cache[string]
-	hashByFileID     cache.Cache[string]
-	availability     *resourceAvailability
-	freshSaves       cache.Cache[bool]
-	driveIndexes     *driveIndexes
+	Name                 store.StoreName
+	client               *APIClient
+	listMagnetsCache     cache.Cache[[]store.ListMagnetsDataItem]
+	listFilesCache       cache.Cache[[]File]
+	myPackIDCache        cache.Cache[string]
+	fileIDByHash         cache.Cache[string]
+	hashByFileID         cache.Cache[string]
+	availability         *resourceAvailability
+	partialAvailability  *partialResourceAvailability
+	pendingPartialTasks  cache.Cache[Task]
+	partialAddFlights    singleflight.Group
+	freshSaves           cache.Cache[bool]
+	driveIndexes         *driveIndexes
 }
 
 func NewStoreClient(config *StoreClientConfig) *StoreClient {
@@ -72,6 +76,8 @@ func NewStoreClient(config *StoreClientConfig) *StoreClient {
 	c.fileIDByHash = cache.NewLRUCache[string](&cache.CacheConfig{Name: "store:pikpak:fileIDByHash", Lifetime: 5 * time.Minute, MaxSize: 32768})
 	c.hashByFileID = cache.NewLRUCache[string](&cache.CacheConfig{Name: "store:pikpak:hashByFileID", Lifetime: 5 * time.Minute, MaxSize: 32768})
 	c.availability = newResourceAvailability()
+	c.partialAvailability = newPartialResourceAvailability()
+	c.pendingPartialTasks = cache.NewLRUCache[Task](&cache.CacheConfig{Name: "store:pikpak:pendingPartialTasks", MaxSize: 1024, Lifetime: 30 * time.Minute})
 	c.driveIndexes = newDriveIndexes()
 	c.freshSaves = cache.NewLRUCache[bool](&cache.CacheConfig{Name: "store:pikpak:freshSaves", Lifetime: 10 * time.Minute, MaxSize: 32768})
 
@@ -100,7 +106,7 @@ func (s *StoreClient) getRecentTask(ctx Ctx, taskId string) (*Task, error) {
 	}
 	resList, err := s.client.ListTasks(&ListTasksParams{
 		Ctx: ctx, Limit: 200,
-		Filters: map[string]map[string]any{"phase": {"in": FilePhaseRunning + "," + FilePhaseError + "," + FilePhaseComplete}},
+		Filters: map[string]map[string]any{"phase": {"in": FilePhaseRunning + "," + FilePhasePending + "," + FilePhaseError + "," + FilePhaseComplete}},
 	})
 	if err != nil {
 		return nil, err
@@ -113,7 +119,7 @@ func (s *StoreClient) getRecentTask(ctx Ctx, taskId string) (*Task, error) {
 	return nil, core.NewStoreError("PikPak task not found")
 }
 
-func (s *StoreClient) waitForTaskComplete(ctx Ctx, initial Task) (*Task, error) {
+func (s *StoreClient) waitForTaskComplete(ctx Ctx, initial Task, onPending func(Ctx, *Task) bool) (*Task, error) {
 	t := &initial
 	if t.Phase == FilePhaseComplete || t.Phase == FilePhaseError || t.Id == "" {
 		return t, nil
@@ -121,6 +127,9 @@ func (s *StoreClient) waitForTaskComplete(ctx Ctx, initial Task) (*Task, error) 
 	deadline, cancel := context.WithTimeout(ctx.GetContext(), 15*time.Second)
 	defer cancel()
 	ctx.Context = deadline
+	if onPending != nil && onPending(ctx, t) {
+		return t, nil
+	}
 	const pollInterval = 500 * time.Millisecond
 	for {
 		timer := time.NewTimer(pollInterval)
@@ -134,8 +143,14 @@ func (s *StoreClient) waitForTaskComplete(ctx Ctx, initial Task) (*Task, error) 
 		if err != nil {
 			return t, err
 		}
+		if onPending != nil && task.FileId == "" {
+			task.FileId = t.FileId
+		}
 		t = task
 		if t.Phase == FilePhaseComplete || t.Phase == FilePhaseError {
+			return t, nil
+		}
+		if onPending != nil && onPending(ctx, t) {
 			return t, nil
 		}
 	}
@@ -242,14 +257,25 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 		return nil, err
 	}
 	ctx := Ctx{Ctx: params.Ctx}
-	timing := store.PlaybackTimingFromContext(ctx.GetContext())
-
-	lookupDone := timing.Stage("drive_lookup")
-	file, err := s.getFileByMagnetHash(ctx, magnet.Hash)
-	lookupDone()
+	if !s.partialHint(ctx, magnet.Hash) {
+		return s.addMagnet(params, magnet)
+	}
+	// Merge only known partial saves for this account/hash, not normal playback.
+	v, err, _ := s.partialAddFlights.Do(s.getCacheKey(ctx, magnet.Hash), func() (any, error) {
+		return s.addMagnet(params, magnet)
+	})
 	if err != nil {
 		return nil, err
 	}
+	data := *v.(*store.AddMagnetData)
+	data.Files = slices.Clone(data.Files)
+	return &data, nil
+}
+
+func (s *StoreClient) addMagnet(params *store.AddMagnetParams, magnet core.MagnetLink) (*store.AddMagnetData, error) {
+	ctx := Ctx{Ctx: params.Ctx}
+	timing := store.PlaybackTimingFromContext(ctx.GetContext())
+	knownPartial := s.partialHint(ctx, magnet.Hash)
 
 	data := &store.AddMagnetData{
 		Hash:    magnet.Hash,
@@ -261,11 +287,57 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 		AddedAt: time.Now(),
 	}
 
+	if pending, ok := s.pendingPartialTask(ctx, magnet.Hash); ok {
+		timing.SetSource("pending_save")
+		task, taskErr := s.getRecentTask(ctx, pending.Id)
+		if taskErr == nil && task != nil && task.Id == pending.Id {
+			if task.FileId == "" {
+				task.FileId = pending.FileId
+			}
+			pending = *task
+			s.rememberPendingPartialTask(ctx, magnet.Hash, pending)
+		}
+		switch pending.Phase {
+		case FilePhaseComplete:
+			s.pendingPartialTasks.Remove(s.getCacheKey(ctx, magnet.Hash))
+			s.markDriveDirty(ctx)
+			if pending.FileId != "" {
+				full := false
+				mRes, readErr := s.getMagnet(&store.GetMagnetParams{Ctx: ctx.Ctx, Id: pending.FileId}, &full)
+				if readErr != nil {
+					return nil, readErr
+				}
+				if mRes.Hash != magnet.Hash {
+					return nil, errors.New("PikPak file hash mismatch")
+				}
+				copyMagnetData(data, mRes)
+				return data, nil
+			}
+			data.Partial = true
+			return data, nil
+		case FilePhaseError:
+			s.pendingPartialTasks.Remove(s.getCacheKey(ctx, magnet.Hash))
+			data.Status = store.MagnetStatusFailed
+			return data, nil
+		default:
+			// A transient task lookup failure is not permission to enqueue again.
+			s.servePartialTask(ctx, data, pending)
+			return data, nil
+		}
+	}
+
+	lookupDone := timing.Stage("drive_lookup")
+	file, err := s.getFileByMagnetHash(ctx, magnet.Hash)
+	lookupDone()
+	if err != nil {
+		return nil, err
+	}
+
 	if file != nil {
 		data.Id = file.Id
 		mRes, err := s.GetMagnet(&store.GetMagnetParams{Ctx: ctx.Ctx, Id: file.Id})
-		if err == nil && mRes.Hash == magnet.Hash && mRes.Status == store.MagnetStatusDownloaded {
-			data.Name, data.Status, data.Files, data.AddedAt, data.Size = mRes.Name, mRes.Status, mRes.Files, mRes.AddedAt, mRes.Size
+		if err == nil && mRes.Hash == magnet.Hash && (mRes.Status == store.MagnetStatusDownloaded || mRes.Partial) {
+			copyMagnetData(data, mRes)
 			s.rememberFreshRoot(ctx, magnet.Hash, data.Id)
 			timing.SetSource("drive_existing")
 			return data, nil
@@ -291,7 +363,7 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 				return nil, err
 			}
 			if mRes.Hash == magnet.Hash {
-				data.Id, data.Name, data.Status, data.Files, data.AddedAt, data.Size = file.Id, mRes.Name, mRes.Status, mRes.Files, mRes.AddedAt, mRes.Size
+				copyMagnetData(data, mRes)
 				s.rememberFreshRoot(ctx, magnet.Hash, data.Id)
 				timing.SetSource("drive_existing")
 				return data, nil
@@ -322,9 +394,25 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 	s.freshSaves.Add(s.getCacheKey(ctx, "hash:"+magnet.Hash), true)
 	data.Id = res.Data.Task.FileId
 	s.rememberFreshRoot(ctx, magnet.Hash, data.Id)
-	initial := Task{Id: res.Data.Task.Id, FileId: data.Id, Phase: res.Data.Task.Phase}
+	initial := Task{Id: res.Data.Task.Id, FileId: data.Id, Phase: res.Data.Task.Phase, Progress: res.Data.Task.Progress}
+	var onPending func(Ctx, *Task) bool
+	if knownPartial {
+		s.rememberPendingPartialTask(ctx, magnet.Hash, initial)
+		var lastProbe time.Time
+		var lastRoot string
+		probes := 0
+		onPending = func(probeCtx Ctx, pending *Task) bool {
+			s.rememberPendingPartialTask(probeCtx, magnet.Hash, *pending)
+			if pending.FileId == "" || probes >= 3 || (pending.FileId == lastRoot && time.Since(lastProbe) < 2*time.Second) {
+				return false
+			}
+			lastProbe, lastRoot = time.Now(), pending.FileId
+			probes++
+			return s.servePartialTask(probeCtx, data, *pending)
+		}
+	}
 	waitDone := timing.Stage("task_wait")
-	task, err := s.waitForTaskComplete(ctx, initial)
+	task, err := s.waitForTaskComplete(ctx, initial, onPending)
 	waitDone()
 	if task != nil {
 		if task.FileId != "" {
@@ -335,14 +423,27 @@ func (s *StoreClient) AddMagnet(params *store.AddMagnetParams) (*store.AddMagnet
 			log.Error("error waiting for task complete", "error", err)
 		}
 		if task.Phase == FilePhaseComplete && data.Id != "" {
+			s.pendingPartialTasks.Remove(s.getCacheKey(ctx, magnet.Hash))
 			s.markDriveDirty(ctx)
-			mRes, err := s.GetMagnet(&store.GetMagnetParams{Ctx: ctx.Ctx, Id: data.Id})
+			full := false
+			mRes, err := s.getMagnet(&store.GetMagnetParams{Ctx: ctx.Ctx, Id: data.Id}, &full)
 			if err != nil {
 				return nil, err
 			}
-			data.Name, data.Status, data.Files, data.AddedAt, data.Size = mRes.Name, mRes.Status, mRes.Files, mRes.AddedAt, mRes.Size
+			if mRes.Hash != magnet.Hash {
+				return nil, errors.New("PikPak file hash mismatch")
+			}
+			copyMagnetData(data, mRes)
 		} else if task.Phase == FilePhaseError {
+			s.pendingPartialTasks.Remove(s.getCacheKey(ctx, magnet.Hash))
 			data.Status = store.MagnetStatusFailed
+			data.Partial = false
+			data.Files = []store.MagnetFile{}
+		} else if knownPartial {
+			s.rememberPendingPartialTask(ctx, magnet.Hash, *task)
+			if !data.Partial || len(data.Files) == 0 {
+				s.servePartialTask(ctx, data, *task)
+			}
 		}
 	}
 	return data, nil
@@ -364,7 +465,8 @@ func (s *StoreClient) CheckMagnet(params *store.CheckMagnetParams) (*store.Check
 	if err != nil {
 		return nil, err
 	}
-	return s.supplementAvailability(params.GetContext(), magnets, data, params.LocalOnly), nil
+	authCtx := Ctx{Ctx: store.Ctx{APIKey: params.GetAPIKey(s.client.apiKey), Context: params.GetContext()}}
+	return s.supplementAvailability(authCtx, magnets, data, params.LocalOnly), nil
 }
 
 type LockedFileLink string
@@ -437,7 +539,7 @@ func (s *StoreClient) GenerateLink(params *store.GenerateLinkParams) (*store.Gen
 	return data, nil
 }
 
-func (c *StoreClient) listFilesFlat(ctx Ctx, folderId string, result []store.MagnetFile, parent *store.MagnetFile, rootFolderId string) ([]store.MagnetFile, error) {
+func (c *StoreClient) listFilesFlat(ctx Ctx, folderId string, result []store.MagnetFile, parent *store.MagnetFile, rootFolderId string, partial bool) ([]store.MagnetFile, error) {
 	if result == nil {
 		result = []store.MagnetFile{}
 	}
@@ -449,6 +551,9 @@ func (c *StoreClient) listFilesFlat(ctx Ctx, folderId string, result []store.Mag
 
 	source := string(c.GetName().Code())
 	for _, f := range files {
+		if partial && (f.Id == "" || f.Trashed || f.Phase != FilePhaseComplete || !validPartialName(f.Name) || (f.ParentId != "" && f.ParentId != folderId)) {
+			continue
+		}
 		file := &store.MagnetFile{
 			Idx:    -1, // order is non-deterministic
 			Link:   LockedFileLink("").create(rootFolderId, f.Id),
@@ -463,11 +568,18 @@ func (c *StoreClient) listFilesFlat(ctx Ctx, folderId string, result []store.Mag
 		}
 
 		if f.Kind == FileKindFolder {
-			result, err = c.listFilesFlat(ctx, f.Id, result, file, rootFolderId)
+			result, err = c.listFilesFlat(ctx, f.Id, result, file, rootFolderId, partial)
 			if err != nil {
 				return nil, err
 			}
 		} else {
+			if partial {
+				if f.Kind != FileKindFile || file.Size <= 0 {
+					continue
+				}
+				complete := true
+				file.Complete = &complete
+			}
 			result = append(result, *file)
 		}
 	}
@@ -476,6 +588,10 @@ func (c *StoreClient) listFilesFlat(ctx Ctx, folderId string, result []store.Mag
 }
 
 func (s *StoreClient) GetMagnet(params *store.GetMagnetParams) (*store.GetMagnetData, error) {
+	return s.getMagnet(params, nil)
+}
+
+func (s *StoreClient) getMagnet(params *store.GetMagnetParams, partialOverride *bool) (*store.GetMagnetData, error) {
 	ctx := Ctx{Ctx: params.Ctx}
 	defer store.PlaybackTimingFromContext(ctx.GetContext()).Stage("file_metadata")()
 	start := time.Now()
@@ -510,13 +626,24 @@ func (s *StoreClient) GetMagnet(params *store.GetMagnetParams) (*store.GetMagnet
 		Files:   []store.MagnetFile{},
 		AddedAt: addedAt,
 	}
+	partial := res.Data.Kind == FileKindFolder && s.partialHint(ctx, data.Hash)
+	if partialOverride != nil {
+		partial = res.Data.Kind == FileKindFolder && *partialOverride
+	}
+	if partial && data.Id != params.Id {
+		return nil, errors.New("PikPak partial root mismatch")
+	}
+	data.Partial = partial
 	if res.Data.Phase == FilePhaseComplete {
 		data.Status = store.MagnetStatusDownloaded
 		s.rememberFile(ctx, data.Hash, data.Id)
 		if res.Data.Kind == FileKindFolder {
-			files, err := s.listFilesFlat(ctx, data.Id, nil, nil, data.Id)
+			files, err := s.listFilesFlat(ctx, data.Id, nil, nil, data.Id, partial)
 			if err != nil {
 				return nil, err
+			}
+			if partial {
+				files = s.filterMaterializedPartialFiles(ctx, data.Hash, files)
 			}
 			data.Files = files
 			data.Size = 0
@@ -660,6 +787,12 @@ func (s *StoreClient) RemoveMagnet(params *store.RemoveMagnetParams) (*store.Rem
 		return nil, err
 	}
 
+	var removedHash string
+	if s.hashByFileID.Get(s.getCacheKey(ctx, params.Id), &removedHash) {
+		if pending, ok := s.pendingPartialTask(ctx, removedHash); ok && pending.FileId == params.Id {
+			s.pendingPartialTasks.Remove(s.getCacheKey(ctx, removedHash))
+		}
+	}
 	s.invalidateFile(ctx, "", params.Id)
 	s.markDriveDirty(ctx)
 	if historyErr == nil {
@@ -748,7 +881,7 @@ func (s *StoreClient) GetWebz(params *store.GetWebzParams) (*store.GetWebzData, 
 	if res.Data.Phase == FilePhaseComplete {
 		data.Status = string(store.MagnetStatusDownloaded)
 		if res.Data.Kind == FileKindFolder {
-			files, err := s.listFilesFlat(ctx, data.Id, nil, nil, data.Id)
+			files, err := s.listFilesFlat(ctx, data.Id, nil, nil, data.Id, false)
 			if err != nil {
 				return nil, err
 			}

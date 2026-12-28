@@ -168,6 +168,7 @@ type MagnetFile struct {
 	VideoHash string                `json:"video_hash,omitempty"`
 	MediaInfo *media_info.MediaInfo `json:"media_info,omitempty"`
 	Source    string                `json:"source,omitempty"`
+	Complete  *bool                 `json:"complete,omitempty"`
 }
 
 func (f *MagnetFile) GetIdx() int {
@@ -236,6 +237,7 @@ type AddMagnetData struct {
 	Files   []MagnetFile `json:"files"`
 	Private bool         `json:"private,omitempty"`
 	AddedAt time.Time    `json:"added_at"`
+	Partial bool         `json:"partial,omitempty"`
 }
 
 type AddMagnetParams struct {
@@ -284,6 +286,7 @@ type GetMagnetData struct {
 	Files   []MagnetFile `json:"files"`
 	Private bool         `json:"private,omitempty"`
 	AddedAt time.Time    `json:"added_at"`
+	Partial bool         `json:"partial,omitempty"`
 }
 
 type GetMagnetParams struct {

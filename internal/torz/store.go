@@ -97,6 +97,9 @@ func handleStoreTorzCheck(w http.ResponseWriter, r *http.Request) {
 
 func TrackAddMagnet(ctx *storecontext.Context, link string, data *store.AddMagnetData, err error) {
 	if data != nil {
+		if data.Partial {
+			return
+		}
 		buddy.TrackMagnet(ctx.Store, data.Hash, data.Name, data.Size, data.Private, data.Files, "", data.Status != store.MagnetStatusDownloaded, ctx.StoreAuthToken)
 		return
 	}
@@ -292,7 +295,9 @@ func handleStoreTorzGet(w http.ResponseWriter, r *http.Request) {
 		server.SendError(w, r, err)
 		return
 	}
-	buddy.TrackMagnet(ctx.Store, data.Hash, data.Name, data.Size, data.Private, data.Files, "", data.Status != store.MagnetStatusDownloaded, ctx.StoreAuthToken)
+	if !data.Partial {
+		buddy.TrackMagnet(ctx.Store, data.Hash, data.Name, data.Size, data.Private, data.Files, "", data.Status != store.MagnetStatusDownloaded, ctx.StoreAuthToken)
+	}
 	server.SendData(w, r, 200, data)
 }
 

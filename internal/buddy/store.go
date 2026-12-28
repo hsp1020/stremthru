@@ -31,6 +31,10 @@ func TrackMagnet(s store.Store, hash string, name string, size int64, private bo
 	if storeCode.HasUntrustedData() {
 		return
 	}
+	if storeCode == store.StoreCodePikPak && slices.ContainsFunc(files, func(f store.MagnetFile) bool { return f.Complete != nil }) {
+		// A materialized partial file set is not a complete torrent manifest.
+		return
+	}
 
 	tInfoSource := torrent_info.TorrentInfoSource(storeCode)
 	tsFiles := torrent_stream.Files{}

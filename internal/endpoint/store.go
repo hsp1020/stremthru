@@ -354,7 +354,7 @@ func getMagnet(ctx *storecontext.Context, magnetId string) (*store.GetMagnetData
 		params.ClientIP = ctx.ClientIP
 	}
 	data, err := ctx.Store.GetMagnet(params)
-	if err == nil {
+	if err == nil && !data.Partial {
 		buddy.TrackMagnet(ctx.Store, data.Hash, data.Name, data.Size, data.Private, data.Files, "", data.Status != store.MagnetStatusDownloaded, ctx.StoreAuthToken)
 	}
 	return data, err

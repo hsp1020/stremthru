@@ -1,16 +1,19 @@
 package stremio_shared
 
 import (
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
+	"github.com/MunifTanjim/stremthru/core"
 	"golang.org/x/text/unicode/norm"
 )
 
 // episodeEvidence is intentionally stricter than release-title guessing:
-// folder/pack ranges and bare digits are never individual episode evidence.
+// folder/pack ranges and unverified bare digits are never individual episode evidence.
 type episodeEvidence struct {
 	seasons, episodes, parts               map[int]struct{}
 	seasonRange, episodeRange, episodePack bool
@@ -38,7 +41,8 @@ var (
 	episodeEnglish         = regexp.MustCompile("(?i)(?:episode|ep|e)[ ._-]*([0-9]{1,4})")
 	episodeKoreanPrefix    = regexp.MustCompile("에피소드[ ._-]*(" + episodeNumber + ")")
 	episodeAsianSuffix     = regexp.MustCompile("(?:제|第)?[ ._-]*(" + episodeNumber + ")[ ._-]*(화|회|부|편|話|话|集)")
-	episodeOfTotal         = regexp.MustCompile("(?i)([0-9]{1,4})[ ._]+of[ ._]+([0-9]{1,4})")
+	episodeOfTotal         = regexp.MustCompile("(?i)([0-9]{1,4})[ ._]+(?:of|из)[ ._]+([0-9]{1,4})")
+	seasonKoreanCoordinate = regexp.MustCompile("(?:시즌|シーズン)[ ._-]*(" + seasonAsianNumber + ")[ ._-]*(?:회|화|부|편|에피소드)[ ._-]*(" + episodeNumber + ")")
 	episodeRangeEnglish    = regexp.MustCompile("(?i)(?:s[ ._-]*[0-9]{1,3}[ ._-]*)?(?:episode|ep|e)[ ._-]*([0-9]{1,4})" + rangeSeparator + "(?:(episode|ep|e)[ ._-]*)?([0-9]{1,4})")
 	episodeRangeAsian      = regexp.MustCompile("(?:제|第)?[ ._-]*" + episodeNumber + "[ ._-]*" + episodeUnits + "?" + rangeSeparator + "(?:제|第)?[ ._-]*" + episodeNumber + "[ ._-]*" + episodeUnits)
 	episodeCompact         = regexp.MustCompile("(?i)(?:s[0-9]{1,3})?(?:ep|e)[0-9]{1,4}(?:ep|e)[0-9]{1,4}")
@@ -211,6 +215,17 @@ func hasEnglishEpisodeRange(s string) bool {
 	return false
 }
 
+// In a numbered title followed by "Season 1", the shared word belongs
+// to the explicit prefix, not to an invented preceding ordinal season.
+func ordinalOverlapsSeasonPrefix(s string, start, end int) bool {
+	for _, p := range seasonEnglish.FindAllStringIndex(s, -1) {
+		if p[0] > start && p[0] < end && p[1] > end && asciiStart(s, p[0]) && (asciiEnd(s, p[1]) || coordinateContinuation(s, p[1])) {
+			return true
+		}
+	}
+	return false
+}
+
 func uniqueNumber(set map[int]struct{}) (int, bool) {
 	if len(set) != 1 {
 		return -1, false
@@ -243,12 +258,16 @@ func parseEpisodeEvidence(name string) episodeEvidence {
 	}
 	for _, re := range []*regexp.Regexp{seasonEnglish, seasonOrdinal, seasonShort} {
 		for _, m := range re.FindAllStringSubmatchIndex(s, -1) {
+			if re == seasonOrdinal && ordinalOverlapsSeasonPrefix(s, m[0], m[1]) {
+				continue
+			}
 			if !asciiStart(s, m[0]) || (!asciiEnd(s, m[1]) && !coordinateContinuation(s, m[1])) {
 				continue
 			}
 			addExplicitNumber(e.seasons, group(s, m, 1), true)
 		}
 	}
+	seasonNumberStarts := map[int]bool{}
 	for _, re := range []*regexp.Regexp{seasonAsianPrefix, seasonAsianSuffix} {
 		for _, m := range re.FindAllStringSubmatchIndex(s, -1) {
 			if (m[2] > 0 && s[m[2]-1] >= '0' && s[m[2]-1] <= '9') || digitContinuation(s, m[1]) {
@@ -258,6 +277,12 @@ func parseEpisodeEvidence(name string) episodeEvidence {
 				continue
 			} // 1기가 is a unit, not a season
 			addExplicitNumber(e.seasons, group(s, m, 1), true)
+			seasonNumberStarts[m[2]] = true
+		}
+	}
+	for _, m := range seasonKoreanCoordinate.FindAllStringSubmatchIndex(s, -1) {
+		if validEpisodeEnd(s, m[1]) {
+			addExplicitNumber(e.episodes, group(s, m, 2), false)
 		}
 	}
 	for _, m := range episodeEnglish.FindAllStringSubmatchIndex(s, -1) {
@@ -274,7 +299,7 @@ func parseEpisodeEvidence(name string) episodeEvidence {
 	for _, m := range episodeAsianSuffix.FindAllStringSubmatchIndex(s, -1) {
 		// Skip the endpoint of a longer unlabeled numeric token and counts
 		// such as 16부작/全16集/총16회; never reinterpret as episode 16.
-		if m[2] > 0 && s[m[2]-1] >= '0' && s[m[2]-1] <= '9' {
+		if seasonNumberStarts[m[2]] || (m[2] > 0 && s[m[2]-1] >= '0' && s[m[2]-1] <= '9') {
 			continue
 		}
 		unit := group(s, m, 2)
@@ -306,4 +331,131 @@ func parseEpisodeEvidence(name string) episodeEvidence {
 		}
 	}
 	return e
+}
+
+// Bare numbers are only candidates here. The actual-file selector verifies
+// their title/folder identity or a coherent sibling sequence before treating
+// them as episode coordinates.
+var (
+	bareEpisodeTrailing   = regexp.MustCompile(`(?i)(?:^|[ ._\-–—]+)([0-9]{1,4})(?:v[0-9]+)?$`)
+	bareEpisodeBracket    = regexp.MustCompile(`(?i)([\[(])\s*([0-9]{1,4})(?:v[0-9]+)?\s*([\])])$`)
+	bareEpisodeRange      = regexp.MustCompile(`(?i)(?:^|[ ._\[\(\-–—])([0-9]{1,4})(?:v[0-9]+)?\s*[-~–—+,]\s*([0-9]{1,4})(?:v[0-9]+)?(?:\s*[\])])?$`)
+	bareEpisodePartPrefix = regexp.MustCompile(`(?i)(?:^|[ ._\-–—])(?:part(?:ie)?|vol(?:ume)?|disc|disk|cd|cour|pt|p|x|h|ddp?|aac|hevc|avc|av1|opus|dts|bit|bits|kbps|mbps)$`)
+	bareEpisodeExtra      = regexp.MustCompile(`(?i)(?:^|[ ._\-–—\[\(])(?:sample|trailer|teaser|preview|recap|extras?|bonus|ova|oad|ona|ncop|nced|interview|highlights?)(?:$|[ ._\-–—\]\)])|예고편|하이라이트|메이킹|인터뷰|비하인드|번외|외전|花絮|特典|総集編`)
+	bareEpisodeDate       = regexp.MustCompile(`(?:^|[^0-9])(?:19|20)[0-9]{2}[ ._\-](?:0[1-9]|1[0-2])[ ._\-](?:0[1-9]|[12][0-9]|3[01])(?:$|[^0-9])`)
+	releaseTechnicalToken = regexp.MustCompile(`(?i)(?:^|[ ._\-–—\[\(])(?:[0-9]{3,4}p|[48]k|x26[45]|h[ ._-]?26[45]|hevc|avc|av1|[0-9]{1,2}[ ._-]?bits?|web[ ._-]?(?:dl|rip)|hdtv|blu[ ._-]?ray|bdri?p|brrip|dvd(?:rip)?|remux|(?:aac|ddp?|eac3|ac3|dts|opus|flac)(?:[ ._-]*[0-9]+(?:[.][0-9]+)?)?|hdr10(?:\+)?|dolby[ ._-]?vision)(?:$|[ ._\-–—\]\)])`)
+)
+
+type bareEpisodeToken struct {
+	number                                 int
+	prefix, stem                           string
+	ok, rangeOrPack, spacedDash, technical bool
+}
+
+func episodeTitleKey(value string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return unicode.ToLower(r)
+		}
+		return -1
+	}, norm.NFKC.String(value))
+}
+
+func trimEpisodeSeparators(s string) string {
+	return strings.Trim(s, " \t\r\n.,_-–—[](){}")
+}
+
+func stripEpisodeTechnicalSuffix(s string) string {
+	if p := releaseTechnicalToken.FindStringIndex(s); p != nil {
+		return strings.TrimRight(s[:p[0]], " \t\r\n.,_-–—")
+	}
+	return strings.TrimSpace(s)
+}
+
+func admissibleBareEpisode(n int) bool {
+	return n > 0 && n <= 9999
+}
+
+func ambiguousBareTechnicalNumber(n int) bool {
+	if n >= 1800 && n <= 2099 {
+		return true // a year requires corroborating adjacent episode evidence
+	}
+	switch n {
+	case 144, 240, 264, 265, 266, 360, 480, 540, 576, 720, 900, 1080, 1440, 2160, 4320:
+		return true // require a verified adjacent sibling sequence
+	default:
+		return false
+	}
+}
+
+func hasBareEpisodeRange(stem string) bool {
+	m := bareEpisodeRange.FindStringSubmatch(stem)
+	if len(m) != 3 {
+		return false
+	}
+	a, _ := strconv.Atoi(m[1])
+	b, _ := strconv.Atoi(m[2])
+	return admissibleBareEpisode(a) && admissibleBareEpisode(b) && a != b && !(a >= 1800 && a <= 2099) && !(b >= 1800 && b <= 2099)
+}
+
+func parseBareEpisodeToken(name string) bareEpisodeToken {
+	name = norm.NFKC.String(path.Base(strings.ReplaceAll(name, "\\", "/")))
+	if !core.HasVideoExtension(name) {
+		return bareEpisodeToken{}
+	}
+	stem := strings.TrimSpace(strings.TrimSuffix(name, path.Ext(name)))
+	if bareEpisodeExtra.MatchString(stem) || bareEpisodeDate.MatchString(stem) {
+		return bareEpisodeToken{}
+	}
+	stem = stripEpisodeTechnicalSuffix(stem)
+	rangeOrPack := hasBareEpisodeRange(stem)
+	var prefix, raw string
+	spacedDash := false
+	if m := bareEpisodeBracket.FindStringSubmatchIndex(stem); m != nil {
+		open, close := group(stem, m, 1), group(stem, m, 3)
+		if (open != "[" || close != "]") && (open != "(" || close != ")") {
+			return bareEpisodeToken{}
+		}
+		prefix, raw = trimEpisodeSeparators(stem[:m[0]]), group(stem, m, 2)
+	} else if m := bareEpisodeTrailing.FindStringSubmatchIndex(stem); m != nil {
+		prefix, raw = trimEpisodeSeparators(stem[:m[0]]), group(stem, m, 1)
+		sep := stem[m[0]:m[2]]
+		spacedDash = strings.HasPrefix(sep, " ") && strings.HasSuffix(sep, " ") && strings.ContainsAny(sep, "-–—") && !strings.ContainsAny(sep, "+,~")
+		if len(raw) == 1 && m[0] > 0 && stem[m[0]] == '.' && stem[m[0]-1] >= '0' && stem[m[0]-1] <= '9' {
+			return bareEpisodeToken{rangeOrPack: rangeOrPack} // decimal, not a bare episode
+		}
+	} else {
+		return bareEpisodeToken{rangeOrPack: rangeOrPack}
+	}
+	n, ok := parseExplicitNumber(raw, false)
+	if !ok || !admissibleBareEpisode(n) || bareEpisodePartPrefix.MatchString(prefix) {
+		return bareEpisodeToken{}
+	}
+	return bareEpisodeToken{number: n, prefix: episodeTitleKey(prefix), stem: episodeTitleKey(stem), ok: true, rangeOrPack: rangeOrPack, spacedDash: spacedDash, technical: ambiguousBareTechnicalNumber(n)}
+}
+
+// Build a conservative title identity from the actual release/folder name,
+// not the requested number. Only recognized scope/release tokens cut the
+// title; unlabelled title digits are deliberately retained.
+func episodeFolderIdentity(name string) string {
+	s := norm.NFKC.String(name)
+	if core.HasVideoExtension(s) {
+		s = strings.TrimSuffix(s, path.Ext(s))
+	}
+	s = stripEpisodeTechnicalSuffix(s)
+	cut := len(s)
+	for _, re := range []*regexp.Regexp{seasonEnglish, seasonOrdinal, seasonShort, seasonAsianPrefix, seasonAsianSuffix, episodeEnglish, episodeKoreanPrefix, episodeAsianSuffix, episodeOfTotal} {
+		for _, m := range re.FindAllStringIndex(s, -1) {
+			if re == seasonOrdinal && ordinalOverlapsSeasonPrefix(s, m[0], m[1]) {
+				continue
+			}
+			if m[0] < cut && asciiStart(s, m[0]) {
+				cut = m[0]
+			}
+		}
+	}
+	if m := bareEpisodeRange.FindStringSubmatchIndex(s); m != nil && hasBareEpisodeRange(s) && m[0] < cut {
+		cut = m[0]
+	}
+	return episodeTitleKey(s[:cut])
 }

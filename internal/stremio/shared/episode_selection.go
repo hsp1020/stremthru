@@ -23,7 +23,7 @@ func NeedsPikPakEpisodeResolution(code store.StoreCode, sid string) bool {
 // wrong cached URL can bypass the resolver after deployment.
 func PikPakEpisodeCacheSuffix(code store.StoreCode, sid string) string {
 	if NeedsPikPakEpisodeResolution(code, sid) {
-		return ":episode-evidence-v2"
+		return ":episode-evidence-v3"
 	}
 	return ""
 }
@@ -41,6 +41,7 @@ type episodeCandidate struct {
 	season                        int
 	seasonKnown, positiveConflict bool
 	requestedSeasonContext        bool
+	bareNumber                    int
 }
 
 func normalizedFilePath(p string) string {
@@ -86,6 +87,148 @@ type episodeTag struct {
 	size       int64
 }
 type episodeTagLookup func() *episodeTag
+
+// Scope comes only from the real release name and containing folders. A
+// generic storage folder is not title identity; explicit season/pack labels
+// still establish a scope for numeric-only files.
+func episodeBareScope(folder, parent string) (map[string]bool, bool, bool) {
+	keys := map[string]bool{}
+	scope, extra := false, false
+	names := append([]string{folder}, strings.Split(parent, "/")...)
+	for _, name := range names {
+		if name == "" || name == "." {
+			continue
+		}
+		if bareEpisodeExtra.MatchString(name) {
+			extra = true
+		}
+		e := parseEpisodeEvidence(name)
+		if len(e.seasons) > 0 || e.seasonRange || e.episodeRange || e.episodePack || hasBareEpisodeRange(name) {
+			scope = true
+		}
+		key := episodeFolderIdentity(name)
+		switch key {
+		case "", "mypack", "downloads", "download", "video", "videos", "files", "folder", "season", "extras", "sample":
+			continue
+		}
+		keys[key] = true
+		scope = true
+	}
+	return keys, scope, extra
+}
+
+type bareSequenceKey struct {
+	parent, prefix string
+	season         int
+}
+
+// Confirm bare episode candidates only by a verified release/folder title,
+// scoped numeric-only filename, or distinct sibling numbers of one series.
+// A file equal to the whole title is never stripped of its own title number.
+func confirmBareEpisodes(folder string, candidates []episodeCandidate) {
+	tokens := make([]bareEpisodeToken, len(candidates))
+	potential := false
+	for i := range candidates {
+		c := &candidates[i]
+		if !c.positiveConflict && !c.evidence.episodeRange && !c.evidence.episodePack && len(c.evidence.episodes) == 0 && len(c.evidence.parts) == 0 {
+			tokens[i] = parseBareEpisodeToken(c.file.GetName())
+			potential = potential || tokens[i].ok || tokens[i].rangeOrPack
+		}
+	}
+	if !potential {
+		return
+	}
+	type scopeContext struct {
+		titles        map[string]bool
+		scoped, extra bool
+	}
+	scopes := map[string]scopeContext{}
+	groups := map[bareSequenceKey]map[int]bool{}
+	trusted := map[bareSequenceKey]map[int]bool{}
+	keys := make([]bareSequenceKey, len(candidates))
+	verifiedScope := make([]bool, len(candidates))
+	add := func(key bareSequenceKey, number int, reliable bool) {
+		if groups[key] == nil {
+			groups[key] = map[int]bool{}
+		}
+		groups[key][number] = true
+		if reliable {
+			if trusted[key] == nil {
+				trusted[key] = map[int]bool{}
+			}
+			trusted[key][number] = true
+		}
+	}
+	for i := range candidates {
+		c := &candidates[i]
+		e := c.evidence
+		if c.positiveConflict || e.episodeRange || e.episodePack || len(e.episodes) > 1 || (len(e.episodes) == 0 && len(e.parts) > 1) {
+			continue
+		}
+		parent := path.Dir(normalizedFilePath(c.file.GetPath()))
+		context, ok := scopes[parent]
+		if !ok {
+			context.titles, context.scoped, context.extra = episodeBareScope(folder, parent)
+			scopes[parent] = context
+		}
+		if context.extra || bareEpisodeExtra.MatchString(c.file.GetName()) {
+			tokens[i] = bareEpisodeToken{}
+			continue
+		}
+		knownTitles, scope := context.titles, context.scoped
+		if n, ok := uniqueNumber(e.episodes); ok {
+			if c.seasonKnown {
+				add(bareSequenceKey{parent, episodeFolderIdentity(c.file.GetName()), c.season}, n, true)
+			}
+			continue
+		}
+		if n, ok := uniqueNumber(e.parts); ok {
+			if c.seasonKnown {
+				add(bareSequenceKey{parent, episodeFolderIdentity(c.file.GetName()), c.season}, n, true)
+			}
+			continue
+		}
+		token := tokens[i]
+		titleMatch := token.prefix != "" && knownTitles[token.prefix]
+		// A spaced dash after an exactly verified numbered title (e.g.
+		// The 100 - 04) is a delimiter, not a range. No sibling-only
+		// inference can turn an otherwise ambiguous range into a file.
+		if token.rangeOrPack && !(token.ok && token.spacedDash && titleMatch) {
+			c.positiveConflict = true
+			tokens[i] = bareEpisodeToken{}
+			continue
+		}
+		if !token.ok || knownTitles[token.stem] {
+			tokens[i] = bareEpisodeToken{}
+			continue
+		}
+		verifiedScope[i] = titleMatch || (token.prefix == "" && scope)
+		if !token.technical && verifiedScope[i] {
+			c.bareNumber = token.number
+		}
+		if c.seasonKnown {
+			key := bareSequenceKey{parent, token.prefix, c.season}
+			keys[i] = key
+			add(key, token.number, !token.technical)
+		} else {
+			tokens[i] = bareEpisodeToken{} // no sibling inference without a season
+		}
+	}
+	for i, token := range tokens {
+		numbers := groups[keys[i]]
+		if !token.ok {
+			continue
+		}
+		if token.technical {
+			if !verifiedScope[i] || !(numbers[token.number-1] && numbers[token.number+1] && (trusted[keys[i]][token.number-1] || trusted[keys[i]][token.number+1])) {
+				continue
+			}
+		} else if len(trusted[keys[i]]) <= 1 {
+			continue
+		}
+		candidates[i].bareNumber = token.number
+	}
+}
 
 // resolveEpisodeFile is the shared strict evidence selector used by both
 // wrap and torz. Only actual files can identify an episode. Parent seasons
@@ -168,6 +311,7 @@ func resolveEpisodeFile(folder string, files []store.File, sid, hint string, pat
 			c.positiveConflict = true
 		}
 	}
+	confirmBareEpisodes(folder, all)
 	confirmed := []episodeCandidate{}
 	for i := range all {
 		c := &all[i]
@@ -178,6 +322,9 @@ func resolveEpisodeFile(folder string, files []store.File, sid, hint string, pat
 			// An explicit episode (e.g. 1회 2부) always takes precedence;
 			// the same season and contradiction checks apply to 부 as 화/회.
 			n, known = uniqueNumber(e.parts)
+			if len(e.parts) == 0 && c.bareNumber > 0 {
+				n, known = c.bareNumber, true
+			}
 		}
 		if e.episodeRange || e.episodePack || len(e.episodes) > 1 || (len(e.episodes) == 0 && len(e.parts) > 1) {
 			c.positiveConflict = true
@@ -206,9 +353,12 @@ func resolveEpisodeFile(folder string, files []store.File, sid, hint string, pat
 		out.Method = method
 		for _, c := range confirmed {
 			if c.file == f {
-				out.TagSafe = !c.requestedSeasonContext
+				out.TagSafe = !c.requestedSeasonContext && c.bareNumber == 0
+				if c.bareNumber > 0 {
+					out.Method = "contextual_bare_" + out.Method
+				}
 				if c.requestedSeasonContext {
-					out.Method = "requested_season_" + method
+					out.Method = "requested_season_" + out.Method
 				}
 				break
 			}

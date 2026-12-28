@@ -38,19 +38,19 @@ type StoreClientConfig struct {
 }
 
 type StoreClient struct {
-	Name                 store.StoreName
-	client               *APIClient
-	listMagnetsCache     cache.Cache[[]store.ListMagnetsDataItem]
-	listFilesCache       cache.Cache[[]File]
-	myPackIDCache        cache.Cache[string]
-	fileIDByHash         cache.Cache[string]
-	hashByFileID         cache.Cache[string]
-	availability         *resourceAvailability
-	partialAvailability  *partialResourceAvailability
-	pendingPartialTasks  cache.Cache[Task]
-	partialAddFlights    singleflight.Group
-	freshSaves           cache.Cache[bool]
-	driveIndexes         *driveIndexes
+	Name                store.StoreName
+	client              *APIClient
+	listMagnetsCache    cache.Cache[[]store.ListMagnetsDataItem]
+	listFilesCache      cache.Cache[[]File]
+	myPackIDCache       cache.Cache[string]
+	fileIDByHash        cache.Cache[string]
+	hashByFileID        cache.Cache[string]
+	availability        *resourceAvailability
+	partialAvailability *partialResourceAvailability
+	pendingPartialTasks cache.Cache[Task]
+	partialAddFlights   singleflight.Group
+	freshSaves          cache.Cache[bool]
+	driveIndexes        *driveIndexes
 }
 
 func NewStoreClient(config *StoreClientConfig) *StoreClient {

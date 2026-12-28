@@ -193,6 +193,7 @@ func handleResolvedStrem(w http.ResponseWriter, r *http.Request, ctx *Ctx, sid, 
 			Files:   amRes.Files,
 			Private: amRes.Private,
 			AddedAt: amRes.AddedAt,
+			Partial: amRes.Partial,
 		}
 
 		isIMDBId := strings.HasPrefix(sid, "tt")
@@ -258,20 +259,22 @@ func handleResolvedStrem(w http.ResponseWriter, r *http.Request, ctx *Ctx, sid, 
 
 		}
 
-		if trackOverride != nil {
-			trackOverride(magnet, file, sid, shouldTagStream)
-		} else {
-			go func() {
-				buddy.TrackMagnet(ctx.Store, magnet.Hash, magnet.Name, magnet.Size, magnet.Private, magnet.Files, torrent_info.GetCategoryFromStremId(sid, ""), magnet.Status != store.MagnetStatusDownloaded, ctx.StoreAuthToken)
-				if shouldTagStream && file != nil {
-					if isIMDBId {
-						torrent_stream.TagStremId(magnet.Hash, file.GetPath(), sid)
-					} else if isAnimeId {
-						torrent_stream.TagAnimeStremId(magnet.Hash, file.GetPath(), sid)
+		if !magnet.Partial {
+			if trackOverride != nil {
+				trackOverride(magnet, file, sid, shouldTagStream)
+			} else {
+				go func() {
+					buddy.TrackMagnet(ctx.Store, magnet.Hash, magnet.Name, magnet.Size, magnet.Private, magnet.Files, torrent_info.GetCategoryFromStremId(sid, ""), magnet.Status != store.MagnetStatusDownloaded, ctx.StoreAuthToken)
+					if shouldTagStream && file != nil {
+						if isIMDBId {
+							torrent_stream.TagStremId(magnet.Hash, file.GetPath(), sid)
+						} else if isAnimeId {
+							torrent_stream.TagAnimeStremId(magnet.Hash, file.GetPath(), sid)
+						}
 					}
-				}
-			}()
+				}()
 
+			}
 		}
 
 		link := ""

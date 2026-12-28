@@ -3,7 +3,6 @@ package pikpak
 import (
 	"context"
 	"strings"
-	"time"
 
 	"github.com/MunifTanjim/stremthru/core"
 	"github.com/MunifTanjim/stremthru/store"

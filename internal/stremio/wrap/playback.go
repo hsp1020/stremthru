@@ -130,6 +130,7 @@ func handleResolvedStrem(w http.ResponseWriter, r *http.Request, ctx *Ctx, magne
 			Files:   amRes.Files,
 			Private: amRes.Private,
 			AddedAt: amRes.AddedAt,
+			Partial: amRes.Partial,
 		}
 
 		magnet, err = stremio_shared.WaitForMagnetStatus(ctx, magnet, store.MagnetStatusDownloaded, 3, 5*time.Second)
@@ -207,16 +208,18 @@ func handleResolvedStrem(w http.ResponseWriter, r *http.Request, ctx *Ctx, magne
 
 		}
 
-		if trackOverride != nil {
-			trackOverride(magnet, file, sid, shouldTagStream)
-		} else {
-			go func() {
-				buddy.TrackMagnet(ctx.Store, magnet.Hash, magnet.Name, magnet.Size, magnet.Private, magnet.Files, torrent_info.GetCategoryFromStremId(sid, ""), magnet.Status != store.MagnetStatusDownloaded, ctx.StoreAuthToken)
-				if shouldTagStream && file != nil {
-					torrent_stream.TagStremId(magnet.Hash, file.GetPath(), sid)
-				}
-			}()
+		if !magnet.Partial {
+			if trackOverride != nil {
+				trackOverride(magnet, file, sid, shouldTagStream)
+			} else {
+				go func() {
+					buddy.TrackMagnet(ctx.Store, magnet.Hash, magnet.Name, magnet.Size, magnet.Private, magnet.Files, torrent_info.GetCategoryFromStremId(sid, ""), magnet.Status != store.MagnetStatusDownloaded, ctx.StoreAuthToken)
+					if shouldTagStream && file != nil {
+						torrent_stream.TagStremId(magnet.Hash, file.GetPath(), sid)
+					}
+				}()
 
+			}
 		}
 
 		link := ""

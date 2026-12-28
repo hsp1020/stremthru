@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -81,12 +82,14 @@ func (e *resourceStatusError) Error() string {
 type resourceAvailability struct {
 	cache   cache.Cache[resourceStatusResult]
 	limiter *resourceLimiter
+	slots   chan struct{}
 }
 
 func newResourceAvailability() *resourceAvailability {
 	return &resourceAvailability{
 		cache:   cache.NewLRUCache[resourceStatusResult](&cache.CacheConfig{Name: "store:pikpak:resourceStatus", MaxSize: 16384, Lifetime: 10 * time.Minute}),
 		limiter: newResourceLimiter(),
+		slots:   make(chan struct{}, resourceLookupWorkers),
 	}
 }
 
@@ -95,12 +98,12 @@ func (a *resourceAvailability) lookup(ctx context.Context, c *APIClient, hash st
 	if a.cache.Get(hash, &status) {
 		return status, true
 	}
-	epoch, ok := a.limiter.acquire(ctx)
+	epoch, ok := a.limiter.acquireSlot(ctx, a.slots)
 	if !ok {
 		return resourceStatusResult{}, false
 	}
 	if a.cache.Get(hash, &status) {
-		a.limiter.release(epoch, 0, false, false, 0)
+		a.limiter.releaseSlot(a.slots, epoch, 0, false, false, 0)
 		return status, true
 	}
 	start := time.Now()
@@ -112,7 +115,7 @@ func (a *resourceAvailability) lookup(ctx context.Context, c *APIClient, hash st
 	}
 	// An expired caller budget is not evidence of provider congestion.
 	measured := ctx.Err() == nil
-	a.limiter.release(epoch, time.Since(start), err == nil, measured, retryAfter)
+	a.limiter.releaseSlot(a.slots, epoch, time.Since(start), err == nil, measured, retryAfter)
 	if err != nil {
 		return resourceStatusResult{}, false
 	}
@@ -124,8 +127,36 @@ func (a *resourceAvailability) lookup(ctx context.Context, c *APIClient, hash st
 	return status, true
 }
 
-// Preserve existing provider metadata; the public checker only supplements
-// missing/unknown hashes. Return one result per hash, not fabricated files.
+// The list is an account-authenticated whole-file index. Preserve the old
+// cached/unknown contract for full and uncached trees; explicit per-file
+// completion is needed only for mixed partial trees.
+func applyResourceList(item *store.CheckMagnetDataItem, files []store.MagnetFile) resourceListState {
+	state := classifyResourceList(files)
+	if state == resourceListUnknown {
+		return state
+	}
+	if state == resourceListPlaceholder {
+		if item.Status != store.MagnetStatusCached {
+			item.Status = store.MagnetStatusUnknown
+		}
+		return state
+	}
+	item.Status = store.MagnetStatusUnknown
+	if state == resourceListFull {
+		item.Status = store.MagnetStatusCached
+	}
+	item.Files = slices.Clone(files)
+	if state != resourceListPartial {
+		for i := range item.Files {
+			item.Files[i].Complete = nil
+		}
+	}
+	return state
+}
+
+// Prefer real file metadata for every unresolved or metadata-less hash, then
+// fall back to the historical public status checker. Local-only checks and
+// provider metadata already returned by buddy remain unchanged.
 func (s *StoreClient) supplementAvailability(authCtx Ctx, magnets []core.MagnetLink, prior *store.CheckMagnetData, localOnly bool) *store.CheckMagnetData {
 	byHash := make(map[string]store.CheckMagnetDataItem, len(prior.Items))
 	for _, item := range prior.Items {
@@ -133,8 +164,8 @@ func (s *StoreClient) supplementAvailability(authCtx Ctx, magnets []core.MagnetL
 	}
 	data := &store.CheckMagnetData{Items: make([]store.CheckMagnetDataItem, 0, len(magnets))}
 	seen := make(map[string]bool, len(magnets))
-	var pending []int
-	var partial []int
+	var listPending, fallback []int
+	states := make([]resourceListState, 0, len(magnets))
 	checked := make([]bool, 0, len(magnets))
 	for _, m := range magnets {
 		if seen[m.Hash] {
@@ -142,69 +173,100 @@ func (s *StoreClient) supplementAvailability(authCtx Ctx, magnets []core.MagnetL
 		}
 		seen[m.Hash] = true
 		item, ok := byHash[m.Hash]
-		confirmed := item.Status == store.MagnetStatusCached
 		if !ok {
 			item = store.CheckMagnetDataItem{Hash: m.Hash, Magnet: m.Link, Status: store.MagnetStatusUnknown, Files: []store.MagnetFile{}}
 		}
 		if item.Files == nil {
 			item.Files = []store.MagnetFile{}
 		}
-		if !localOnly && item.Status != store.MagnetStatusCached {
-			var status resourceStatusResult
-			if s.availability.cache.Get(m.Hash, &status) {
-				confirmed = true
-				if status.Status == "OK" {
-					item.Status = store.MagnetStatusCached
-				} else if status.Partial && item.Status == store.MagnetStatusUnknown && len(item.Files) == 0 {
-					partial = append(partial, len(data.Items))
+		state := resourceListUnknown
+		confirmed := item.Status == store.MagnetStatusCached || len(item.Files) > 0
+		if !localOnly && len(item.Files) == 0 {
+			if files, ok := s.partialAvailability.cached(s.getCacheKey(authCtx, m.Hash)); ok {
+				state = applyResourceList(&item, files)
+				if state == resourceListUnknown {
+					fallback = append(fallback, len(data.Items))
+				} else {
+					confirmed = true
 				}
 			} else {
-				pending = append(pending, len(data.Items))
+				listPending = append(listPending, len(data.Items))
 			}
 		}
 		data.Items = append(data.Items, item)
+		states = append(states, state)
 		checked = append(checked, confirmed)
+	}
+	if len(listPending) == 0 && len(fallback) == 0 {
+		return data
 	}
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(authCtx.GetContext(), resourceLookupTimeout)
 	defer cancel()
-	partialByIndex := make([]bool, len(data.Items))
-	jobs := make(chan int, len(pending))
-	for _, i := range pending {
-		jobs <- i
-	}
-	close(jobs)
-	var wg sync.WaitGroup
-	for range min(resourceLookupWorkers, len(pending)) {
-		wg.Go(func() {
-			for i := range jobs {
-				if ctx.Err() != nil {
-					return
-				}
-				if status, ok := s.availability.lookup(ctx, s.client, data.Items[i].Hash); ok {
-					checked[i] = true
-					if status.Status == "OK" {
-						data.Items[i].Status = store.MagnetStatusCached
-					} else if status.Partial && data.Items[i].Status == store.MagnetStatusUnknown && len(data.Items[i].Files) == 0 {
-						partialByIndex[i] = true
-					}
-				}
+
+	if len(listPending) > 0 {
+		// Leave part of the original eight-second budget for the fallback.
+		listCtx, cancelList := context.WithTimeout(ctx, resourceListTimeout)
+		if session, ok := s.partialAvailability.session(listCtx, s.client, authCtx); ok {
+			jobs := make(chan int, len(listPending))
+			for _, i := range listPending {
+				jobs <- i
 			}
-		})
-	}
-	wg.Wait()
-	for i, p := range partialByIndex {
-		if p {
-			partial = append(partial, i)
+			close(jobs)
+			var wg sync.WaitGroup
+			for range min(resourceLookupWorkers, len(listPending)) {
+				wg.Go(func() {
+					for i := range jobs {
+						if listCtx.Err() != nil {
+							return
+						}
+						item := &data.Items[i]
+						files := s.partialAvailability.lookup(listCtx, s.client, session, item.Hash)
+						if state := applyResourceList(item, files); state != resourceListUnknown {
+							states[i] = state
+							checked[i] = true
+						}
+					}
+				})
+			}
+			wg.Wait()
+		}
+		cancelList()
+		for _, i := range listPending {
+			if states[i] == resourceListUnknown {
+				fallback = append(fallback, i)
+			}
 		}
 	}
-	if len(partial) != 0 {
-		s.partialAvailability.supplement(ctx, s.client, authCtx, data, partial)
+	if len(fallback) > 0 {
+		jobs := make(chan int, len(fallback))
+		for _, i := range fallback {
+			jobs <- i
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		for range min(resourceLookupWorkers, len(fallback)) {
+			wg.Go(func() {
+				for i := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
+					item := &data.Items[i]
+					if status, ok := s.availability.lookup(ctx, s.client, item.Hash); ok {
+						checked[i] = true
+						// A miss in the file index is not proof against
+						// an existing buddy-confirmed cached magnet.
+						if status.Status == "OK" {
+							item.Status = store.MagnetStatusCached
+						}
+					}
+				}
+			})
+		}
+		wg.Wait()
 	}
-	if len(pending) == 0 {
-		return data
-	}
-	confirmed, cached := 0, 0
+
+	confirmed, cached, full, partial, uncached, placeholder := 0, 0, 0, 0, 0, 0
 	for i, item := range data.Items {
 		if checked[i] {
 			confirmed++
@@ -212,8 +274,17 @@ func (s *StoreClient) supplementAvailability(authCtx Ctx, magnets []core.MagnetL
 		if item.Status == store.MagnetStatusCached {
 			cached++
 		}
+		switch states[i] {
+		case resourceListFull:
+			full++
+		case resourceListPartial:
+			partial++
+		case resourceListUncached:
+			uncached++
+		case resourceListPlaceholder:
+			placeholder++
+		}
 	}
-	// Keep the existing response contract, but expose incomplete checks separately.
-	log.Info("resource availability", "hash_count", len(data.Items), "checked", confirmed, "cached", cached, "unresolved", len(data.Items)-confirmed, "limit", s.availability.limiter.currentLimit(), "duration", time.Since(start))
+	log.Info("resource availability", "hash_count", len(data.Items), "checked", confirmed, "cached", cached, "unresolved", len(data.Items)-confirmed, "list_full", full, "list_partial", partial, "list_uncached", uncached, "list_placeholder", placeholder, "status_fallback", len(fallback), "limit", s.partialAvailability.limiter.currentLimit(), "status_limit", s.availability.limiter.currentLimit(), "duration", time.Since(start))
 	return data
 }

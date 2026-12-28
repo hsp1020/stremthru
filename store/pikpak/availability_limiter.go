@@ -15,8 +15,8 @@ const (
 	resourceLookupRecoveryWindows = 2
 )
 
-// resourceLimiter is shared by all availability checks on this store client.
-// Only public resource/status requests use it; authentication and playback do not.
+// Each resource lookup endpoint has its own adaptive limiter shared by all
+// search batches on this store client. Authentication/playback do not use it.
 type resourceLimiter struct {
 	mu                                    sync.Mutex
 	active, limit                         int
@@ -64,6 +64,36 @@ func (l *resourceLimiter) acquire(ctx context.Context) (uint64, bool) {
 			}
 		}
 	}
+}
+
+// Reserve an endpoint permit before waiting for a shared HTTP slot, so an
+// endpoint's Retry-After never holds capacity needed by the fallback.
+// Recheck the permit after waiting in case the endpoint was throttled.
+func (l *resourceLimiter) acquireSlot(ctx context.Context, slots chan struct{}) (uint64, bool) {
+	for {
+		epoch, ok := l.acquire(ctx)
+		if !ok {
+			return 0, false
+		}
+		select {
+		case slots <- struct{}{}:
+			l.mu.Lock()
+			allowed := !time.Now().Before(l.cooldown) && (epoch == l.epoch || l.active <= l.limit)
+			l.mu.Unlock()
+			if allowed && ctx.Err() == nil {
+				return epoch, true
+			}
+			l.releaseSlot(slots, epoch, 0, false, false, 0)
+		case <-ctx.Done():
+			l.release(epoch, 0, false, false, 0)
+			return 0, false
+		}
+	}
+}
+
+func (l *resourceLimiter) releaseSlot(slots chan struct{}, epoch uint64, duration time.Duration, success, measured bool, retryAfter time.Duration) {
+	l.release(epoch, duration, success, measured, retryAfter)
+	<-slots
 }
 
 func (l *resourceLimiter) resetWindow() {

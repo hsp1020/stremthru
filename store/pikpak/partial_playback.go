@@ -33,6 +33,12 @@ func (s *StoreClient) partialHint(ctx Ctx, hash string) bool {
 	if _, ok := s.pendingPartialTask(ctx, hash); ok {
 		return true
 	}
+	// The authenticated list supersedes a stale public status hint for this
+	// account. Retain the small hint even if its larger file tree is evicted.
+	var state resourceListState
+	if s.partialAvailability.states.Get(s.getCacheKey(ctx, hash), &state) && state != resourceListPlaceholder {
+		return state == resourceListPartial
+	}
 	var result resourceStatusResult
 	return s.availability.cache.Get(hash, &result) && result.Partial
 }

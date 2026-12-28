@@ -76,7 +76,7 @@ func NewStoreClient(config *StoreClientConfig) *StoreClient {
 	c.fileIDByHash = cache.NewLRUCache[string](&cache.CacheConfig{Name: "store:pikpak:fileIDByHash", Lifetime: 5 * time.Minute, MaxSize: 32768})
 	c.hashByFileID = cache.NewLRUCache[string](&cache.CacheConfig{Name: "store:pikpak:hashByFileID", Lifetime: 5 * time.Minute, MaxSize: 32768})
 	c.availability = newResourceAvailability()
-	c.partialAvailability = newPartialResourceAvailability()
+	c.partialAvailability = newPartialResourceAvailability(c.availability.slots)
 	c.pendingPartialTasks = cache.NewLRUCache[Task](&cache.CacheConfig{Name: "store:pikpak:pendingPartialTasks", MaxSize: 1024, Lifetime: 30 * time.Minute})
 	c.driveIndexes = newDriveIndexes()
 	c.freshSaves = cache.NewLRUCache[bool](&cache.CacheConfig{Name: "store:pikpak:freshSaves", Lifetime: 10 * time.Minute, MaxSize: 32768})

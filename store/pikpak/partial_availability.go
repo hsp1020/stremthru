@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/MunifTanjim/stremthru/internal/cache"
@@ -18,11 +17,12 @@ import (
 )
 
 const (
-	partialLookupTimeout = 2 * time.Second
-	partialLookupWorkers = 4
-	partialMaxResponse   = 2 << 20
-	partialMaxFiles      = 4096
-	resourceListPath     = "/drive/v1/resource/list"
+	partialLookupTimeout  = 2 * time.Second
+	resourceListTimeout   = 6 * time.Second
+	resourceListAuthSlots = 4
+	partialMaxResponse    = 2 << 20
+	partialMaxFiles       = 4096
+	resourceListPath      = "/drive/v1/resource/list"
 )
 
 type resourceListTree struct {
@@ -45,15 +45,16 @@ type resourceListResponse struct {
 	List *resourceListTree `json:"list"`
 }
 
-// A partial or malformed tree must not advertise any file as cached. Root
-// directory names are torrent names, not path components.
+// Reject malformed/incomplete trees, but keep valid trees that contain no
+// indexed files. Root directory names are torrent names, not path components.
 func parsePartialResource(data resourceListResponse) []store.MagnetFile {
 	if data.Err != "" || data.ErrCode != 0 || data.List == nil || data.List.NextPageToken != "" || len(data.List.Resources) == 0 {
 		return nil
 	}
 	seen := make(map[string]bool)
 	var files []store.MagnetFile
-	hasComplete := false
+	hasPositiveSize := false
+	flatBytes := 0
 	var walk func([]resourceListEntry, string, int) bool
 	walk = func(entries []resourceListEntry, prefix string, depth int) bool {
 		if depth > 64 || entries == nil {
@@ -64,6 +65,10 @@ func parsePartialResource(data resourceListResponse) []store.MagnetFile {
 				return false
 			}
 			path := prefix + "/" + entry.Name
+			flatBytes += len(path) + len(entry.Name)
+			if flatBytes > partialMaxResponse {
+				return false
+			}
 			if seen[path] {
 				return false
 			}
@@ -87,7 +92,7 @@ func parsePartialResource(data resourceListResponse) []store.MagnetFile {
 			if hash != "" && (len(hash) != 40 || err != nil || hash == strings.Repeat("0", 40)) {
 				return false
 			}
-			hasComplete = hasComplete || complete
+			hasPositiveSize = hasPositiveSize || size > 0
 			var known *bool
 			if size > 0 {
 				known = &complete
@@ -105,8 +110,8 @@ func parsePartialResource(data resourceListResponse) []store.MagnetFile {
 	} else if !walk(top, "", 0) {
 		return nil
 	}
-	if !hasComplete {
-		return nil // index miss or placeholder
+	if !hasPositiveSize {
+		return nil // empty index placeholder, not a real file tree
 	}
 	return files
 }
@@ -142,74 +147,203 @@ func (c *APIClient) resourceList(ctx Ctx, hash string) ([]store.MagnetFile, erro
 	if err := json.Unmarshal(body, &data); err != nil {
 		return nil, err
 	}
+	if isResourceListPlaceholder(data, hash) {
+		return []store.MagnetFile{}, nil
+	}
 	files := parsePartialResource(data)
 	if len(files) == 0 {
-		return nil, errors.New("unavailable or incomplete PikPak resource list")
+		return nil, errResourceListUnavailable
 	}
 	return files, nil
 }
 
+// A hash-named, zero-byte root entry is PikPak's normal negative index
+// response, not malformed metadata and not a reason to duplicate the query.
+func isResourceListPlaceholder(data resourceListResponse, hash string) bool {
+	if data.Err != "" || data.ErrCode != 0 || data.List == nil || data.List.NextPageToken != "" || len(data.List.Resources) != 1 {
+		return false
+	}
+	entry := data.List.Resources[0]
+	return entry.IsDir != nil && !*entry.IsDir && entry.Dir == nil &&
+		strings.EqualFold(entry.Name, hash) && entry.Size == "0" && entry.Meta.Hash == ""
+}
+
+var errResourceListUnavailable = errors.New("unavailable or incomplete PikPak resource list")
+
+type resourceListState uint8
+
+const (
+	resourceListUnknown resourceListState = iota
+	resourceListFull
+	resourceListPartial
+	resourceListUncached
+	resourceListPlaceholder
+)
+
+func classifyResourceList(files []store.MagnetFile) resourceListState {
+	if files == nil {
+		return resourceListUnknown
+	}
+	if len(files) == 0 {
+		return resourceListPlaceholder
+	}
+	anyComplete, allComplete := false, true
+	for _, f := range files {
+		complete := f.Complete != nil && *f.Complete
+		anyComplete = anyComplete || complete
+		allComplete = allComplete && complete
+	}
+	switch {
+	case allComplete:
+		return resourceListFull
+	case anyComplete:
+		return resourceListPartial
+	default:
+		return resourceListUncached
+	}
+}
+
 type partialResourceAvailability struct {
-	cache      cache.Cache[[]store.MagnetFile]
+	cache      cache.Cache[[]store.MagnetFile] // partial trees used by playback validation
+	listings   cache.Cache[[]store.MagnetFile] // full, uncached and transient misses
+	states     cache.Cache[resourceListState]  // account-scoped hints, even if file metadata was evicted
+	limiter    *resourceLimiter
 	slots      chan struct{}
+	authSlots  chan struct{}
 	flight     singleflight.Group
 	authFlight singleflight.Group
 }
 
-func newPartialResourceAvailability() *partialResourceAvailability {
+func newPartialResourceAvailability(slots chan struct{}) *partialResourceAvailability {
 	return &partialResourceAvailability{
-		cache: cache.NewLRUCache[[]store.MagnetFile](&cache.CacheConfig{Name: "store:pikpak:partialResource", MaxSize: 128, Lifetime: 45 * time.Second}),
-		slots: make(chan struct{}, partialLookupWorkers),
+		cache:     cache.NewLRUCache[[]store.MagnetFile](&cache.CacheConfig{Name: "store:pikpak:partialResource", MaxSize: 128, Lifetime: 45 * time.Second}),
+		listings:  cache.NewLRUCache[[]store.MagnetFile](&cache.CacheConfig{Name: "store:pikpak:resourceList", MaxSize: 1024, Lifetime: 10 * time.Minute}),
+		states:    cache.NewLRUCache[resourceListState](&cache.CacheConfig{Name: "store:pikpak:resourceListState", MaxSize: 16384, Lifetime: 45 * time.Second}),
+		limiter:   newResourceLimiter(),
+		slots:     slots,
+		authSlots: make(chan struct{}, resourceListAuthSlots),
 	}
 }
 
-func (a *partialResourceAvailability) lookup(ctx context.Context, c *APIClient, authCtx Ctx, hash string) []store.MagnetFile {
-	account := authCtx.GetDeviceId()
-	key := account + ":" + hash
+func (a *partialResourceAvailability) cached(key string) ([]store.MagnetFile, bool) {
 	var files []store.MagnetFile
 	if a.cache.Get(key, &files) {
-		return files
+		return files, true
 	}
-	ch := a.flight.DoChan(key, func() (any, error) {
-		var files []store.MagnetFile
-		if a.cache.Get(key, &files) {
-			return files, nil
+	ok := a.listings.Get(key, &files)
+	return files, ok
+}
+
+func (a *partialResourceAvailability) remember(key string, files []store.MagnetFile) {
+	state := classifyResourceList(files)
+	if state == resourceListUnknown {
+		// A transient failure may be retried shortly; fallback still uses
+		// the normal public status cache.
+		_ = a.listings.AddWithLifetime(key, nil, 5*time.Second)
+		return
+	}
+	ttl := 45 * time.Second
+	if state == resourceListFull {
+		ttl = 10 * time.Minute
+	}
+	_ = a.states.AddWithLifetime(key, state, ttl)
+	if state == resourceListPartial {
+		_ = a.cache.Add(key, files)
+		return
+	}
+	// Bound the extra full/uncached metadata cache's memory without
+	// truncating the response or falsely classifying large packs.
+	if len(files) > 256 {
+		return
+	}
+	bytes := 0
+	for _, file := range files {
+		bytes += len(file.Path) + len(file.Name)
+		if bytes > 64<<10 {
+			return
 		}
+	}
+	_ = a.listings.AddWithLifetime(key, files, ttl)
+}
+
+// Authentication is prepared once per batch, sharing a concurrent refresh
+// for the same account. Do not spawn unbounded login attempts.
+func (a *partialResourceAvailability) session(ctx context.Context, c *APIClient, authCtx Ctx) (Ctx, bool) {
+	if u := authCtx.GetUser(); u.Username == "" || u.Password == "" {
+		return Ctx{}, false
+	}
+	account := authCtx.GetDeviceId()
+	ch := a.authFlight.DoChan(account, func() (any, error) {
 		select {
-		case a.slots <- struct{}{}:
-			defer func() { <-a.slots }()
+		case a.authSlots <- struct{}{}:
+			defer func() { <-a.authSlots }()
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		session, err, _ := a.authFlight.Do(account, func() (any, error) {
-			session := authCtx
-			session.Context = ctx
-			if err := c.withAccessToken(&session); err != nil {
-				return nil, err
-			}
-			if err := c.withCaptchaToken(&session, http.MethodPost, resourceListPath); err != nil {
-				return nil, err
-			}
-			return session, nil
-		})
-		if err != nil {
+		session := authCtx
+		session.Context = ctx
+		if err := c.withAccessToken(&session); err != nil {
 			return nil, err
 		}
-		sessionCtx := session.(Ctx)
-		sessionCtx.Context = ctx
-		files, err = c.resourceList(sessionCtx, hash)
+		if err := c.withCaptchaToken(&session, http.MethodPost, resourceListPath); err != nil {
+			return nil, err
+		}
+		return session, nil
+	})
+	select {
+	case <-ctx.Done():
+		return Ctx{}, false
+	case result := <-ch:
+		if result.Err == nil {
+			return result.Val.(Ctx), true
+		}
+		return Ctx{}, false
+	}
+}
+
+func (a *partialResourceAvailability) lookup(ctx context.Context, c *APIClient, session Ctx, hash string) []store.MagnetFile {
+	key := session.GetDeviceId() + ":" + hash
+	if files, ok := a.cached(key); ok {
+		return files
+	}
+	ch := a.flight.DoChan(key, func() (any, error) {
+		if files, ok := a.cached(key); ok {
+			return files, nil
+		}
+		epoch, ok := a.limiter.acquireSlot(ctx, a.slots)
+		if !ok {
+			return nil, ctx.Err()
+		}
+		if files, ok := a.cached(key); ok {
+			a.limiter.releaseSlot(a.slots, epoch, 0, false, false, 0)
+			return files, nil
+		}
+		start := time.Now()
+		session.Context = ctx
+		files, err := c.resourceList(session, hash)
+		var retryAfter time.Duration
+		var upstream *resourceStatusError
+		measured := ctx.Err() == nil
+		if errors.As(err, &upstream) {
+			if upstream.statusCode == http.StatusTooManyRequests {
+				retryAfter = resourceRetryAfter(upstream.retryAfter)
+			} else if upstream.statusCode == http.StatusUnauthorized || upstream.statusCode == http.StatusForbidden {
+				// A rejected account session is not global provider congestion.
+				measured = false
+			}
+		}
+		// A regular index miss/placeholder is not provider congestion.
+		a.limiter.releaseSlot(a.slots, epoch, time.Since(start), err == nil || errors.Is(err, errResourceListUnavailable), measured, retryAfter)
 		if err != nil {
-			// A transient failure may be retried shortly; never mark a file
-			// as cached, and don't log credentials or provider payloads.
 			if ctx.Err() == nil {
-				_ = a.cache.AddWithLifetime(key, nil, 5*time.Second)
+				a.remember(key, nil)
 			}
 			return nil, err
 		}
-		_ = a.cache.Add(key, files)
+		a.remember(key, files)
 		return files, nil
 	})
 	select {
@@ -221,32 +355,4 @@ func (a *partialResourceAvailability) lookup(ctx context.Context, c *APIClient, 
 		}
 		return nil
 	}
-}
-
-func (a *partialResourceAvailability) supplement(ctx context.Context, c *APIClient, authCtx Ctx, data *store.CheckMagnetData, indexes []int) {
-	if u := authCtx.GetUser(); u.Username == "" || u.Password == "" {
-		return
-	}
-	ctx, cancel := context.WithTimeout(ctx, partialLookupTimeout)
-	defer cancel()
-	jobs := make(chan int, len(indexes))
-	for _, i := range indexes {
-		jobs <- i
-	}
-	close(jobs)
-	var wg sync.WaitGroup
-	for range min(partialLookupWorkers, len(indexes)) {
-		wg.Go(func() {
-			for i := range jobs {
-				if ctx.Err() != nil {
-					return
-				}
-				item := &data.Items[i]
-				if files := a.lookup(ctx, c, authCtx, item.Hash); len(files) != 0 {
-					item.Files = files
-				}
-			}
-		})
-	}
-	wg.Wait()
 }

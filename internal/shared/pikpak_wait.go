@@ -367,18 +367,24 @@ func publicPikPakWaitIP(ip netip.Addr) bool {
 
 // No HTTP redirects or proxy credentials; resolve once and dial only a
 // validated public address. TLS still verifies the original CDN hostname.
+var (
+	errPikPakWaitDestination = errors.New("unsupported PikPak wait destination")
+	errPikPakWaitDNS         = errors.New("PikPak wait DNS unavailable")
+	errPikPakWaitConnection  = errors.New("PikPak wait connection unavailable")
+)
+
 func dialPikPakWait(ctx context.Context, network, address string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil || port != "443" || !validPikPakProbeURL(&url.URL{Scheme: "https", Host: address}) {
-		return nil, errors.New("unsupported PikPak wait destination")
+		return nil, errPikPakWaitDestination
 	}
 	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	if err != nil || len(ips) == 0 {
-		return nil, errors.New("PikPak wait DNS unavailable")
+		return nil, errPikPakWaitDNS
 	}
 	for _, ip := range ips {
 		if !publicPikPakWaitIP(ip) {
-			return nil, errors.New("unsupported PikPak wait destination")
+			return nil, errPikPakWaitDestination
 		}
 	}
 	dialer := net.Dialer{Timeout: 2 * time.Second}
@@ -387,7 +393,7 @@ func dialPikPakWait(ctx context.Context, network, address string) (net.Conn, err
 			return conn, nil
 		}
 	}
-	return nil, errors.New("PikPak wait connection unavailable")
+	return nil, errPikPakWaitConnection
 }
 
 var pikPakWaitHTTP = &http.Client{

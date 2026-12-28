@@ -3,7 +3,10 @@ package shared
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -84,9 +87,14 @@ func coldWake(ctx context.Context, client *http.Client, link string) (status int
 }
 
 func coldWakeWithRetryAfter(ctx context.Context, client *http.Client, link string) (status int, result, retryAfter string) {
+	status, result, retryAfter, _ = coldWakeDetailed(ctx, client, link)
+	return
+}
+
+func coldWakeDetailed(ctx context.Context, client *http.Client, link string) (status int, result, retryAfter, detail string) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
 	if err != nil {
-		return 0, "request_error", ""
+		return 0, "request_error", "", "invalid_url"
 	}
 	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := client.Do(req)
@@ -95,18 +103,56 @@ func coldWakeWithRetryAfter(ctx context.Context, client *http.Client, link strin
 	}
 	if err != nil {
 		if ctx.Err() != nil {
-			return 0, "timeout", ""
+			return 0, "timeout", "", wakeTransportError(ctx.Err())
 		}
-		return 0, "request_error", ""
+		return 0, "request_error", "", wakeTransportError(err)
 	}
 	status = resp.StatusCode
 	retryAfter = resp.Header.Get("Retry-After")
 	storageClass, description := coldHeaderValues(resp.Header)
 	if storageClass != "" || description != "" {
-		return status, "cold", retryAfter
+		return status, "cold", retryAfter, ""
 	}
 	if status >= 200 && status < 300 {
-		return status, "sent", retryAfter
+		return status, "sent", retryAfter, ""
 	}
-	return status, "http_status", retryAfter
+	return status, "http_status", retryAfter, "http_status"
+}
+
+// Keep signed URLs and raw transport errors out of diagnostics.
+func wakeTransportError(err error) string {
+	if errors.Is(err, errPikPakWaitDestination) {
+		return "unsupported_destination"
+	}
+	if errors.Is(err, errPikPakWaitDNS) {
+		return "dns"
+	}
+	if errors.Is(err, errPikPakWaitConnection) {
+		return "connection"
+	}
+
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	var dns *net.DNSError
+	if errors.As(err, &dns) {
+		return "dns"
+	}
+	var cert x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	if errors.As(err, &cert) || errors.As(err, &hostname) {
+		return "tls_certificate"
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return "timeout"
+	}
+	var op *net.OpError
+	if errors.As(err, &op) {
+		return "connection"
+	}
+	return "request_error"
 }

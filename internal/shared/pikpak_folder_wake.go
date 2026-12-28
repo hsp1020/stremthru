@@ -24,12 +24,12 @@ func pikPakFolderWakeCallback(ctx *storecontext.Context, data *store.GenerateLin
 	}
 	account, root, folder, file := ctx.StoreAuthToken, data.PikPakRootID, data.PikPakFolderID, data.PikPakFileID
 	return func() {
-		client.QueueFolderWake(account, root, folder, file, func(ctx context.Context, link string) (int, string) {
+		client.QueueFolderWake(account, root, folder, file, func(ctx context.Context, link string) (int, string, string) {
 			if _, ok := validPikPakWaitLink(link); !ok {
-				return 0, ""
+				return 0, "", "invalid_url"
 			}
-			status, _, retry := coldWakeWithRetryAfter(ctx, pikPakFolderWakeHTTP, link)
-			return status, retry
+			status, _, retry, detail := coldWakeDetailed(ctx, pikPakFolderWakeHTTP, link)
+			return status, retry, detail
 		})
 	}
 }

@@ -20,6 +20,7 @@ const (
 type resourceLimiterSettings struct {
 	max, min, window, recoveryWindows int
 	logMessage                        string
+	levels                            []int
 }
 type resourceLimiter struct {
 	settings                              resourceLimiterSettings
@@ -34,7 +35,7 @@ type resourceLimiter struct {
 }
 
 func newResourceLimiter() *resourceLimiter {
-	return newConfiguredResourceLimiter(resourceLimiterSettings{resourceLookupWorkers, resourceLookupMinWorkers, resourceLookupWindow, resourceLookupRecoveryWindows, "resource availability concurrency changed"})
+	return newConfiguredResourceLimiter(resourceLimiterSettings{max: resourceLookupWorkers, min: resourceLookupMinWorkers, window: resourceLookupWindow, recoveryWindows: resourceLookupRecoveryWindows, logMessage: "resource availability concurrency changed"})
 }
 
 func newConfiguredResourceLimiter(settings resourceLimiterSettings) *resourceLimiter {
@@ -109,6 +110,46 @@ func (l *resourceLimiter) resetWindow() {
 	l.samples, l.failed, l.elapsed = 0, 0, 0
 }
 
+// The cache lookup retains its original halving/recovery algorithm; folder
+// wake alone supplies discrete stages.
+func (l *resourceLimiter) lowerLimit() int {
+	for _, limit := range l.settings.levels {
+		if limit < l.limit {
+			return limit
+		}
+	}
+	if len(l.settings.levels) > 0 {
+		return l.settings.min
+	}
+	return max(l.settings.min, l.limit/2)
+}
+
+func (l *resourceLimiter) higherLimit() int {
+	for i := len(l.settings.levels) - 1; i >= 0; i-- {
+		if l.settings.levels[i] > l.limit {
+			return l.settings.levels[i]
+		}
+	}
+	if len(l.settings.levels) > 0 {
+		return l.settings.max
+	}
+	return min(l.settings.max, l.limit+max(1, l.limit/4))
+}
+
+func (l *resourceLimiter) reduceForRetry(previous int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.limit < previous {
+		return
+	} // already throttled in this pass
+	limit := l.lowerLimit()
+	if limit < l.limit {
+		l.resize(limit, "retry")
+		close(l.changed)
+		l.changed = make(chan struct{})
+	}
+}
+
 func (l *resourceLimiter) resize(limit int, reason string) {
 	if l.limit != limit {
 		log.Info(l.settings.logMessage, "previous", l.limit, "limit", limit, "reason", reason)
@@ -147,7 +188,7 @@ func (l *resourceLimiter) release(epoch uint64, duration time.Duration, success,
 	if retryAfter > 0 {
 		// Concurrent 429s in the same cooldown do not halve the limit repeatedly.
 		if !now.Before(l.cooldown) {
-			l.resize(max(l.settings.min, l.limit/2), "http_429")
+			l.resize(l.lowerLimit(), "http_429")
 		}
 		if until := now.Add(retryAfter); until.After(l.cooldown) {
 			l.cooldown = until
@@ -176,7 +217,7 @@ func (l *resourceLimiter) release(epoch uint64, duration time.Duration, success,
 	// Relative latency change avoids penalizing a naturally slower network.
 	slow := l.baseline > 0 && mean >= 2*l.baseline && mean-l.baseline >= 250*time.Millisecond
 	if l.failed*5 >= l.samples {
-		l.resize(max(l.settings.min, l.limit/2), "errors")
+		l.resize(l.lowerLimit(), "errors")
 		return
 	}
 	if slow {
@@ -184,7 +225,7 @@ func (l *resourceLimiter) release(epoch uint64, duration time.Duration, success,
 		l.healthy = 0
 		l.resetWindow()
 		if l.slowWindows >= 2 {
-			l.resize(max(l.settings.min, l.limit/2), "latency")
+			l.resize(l.lowerLimit(), "latency")
 		}
 		return
 	}
@@ -203,7 +244,7 @@ func (l *resourceLimiter) release(epoch uint64, duration time.Duration, success,
 	}
 	l.resetWindow()
 	if l.limit < l.settings.max && l.healthy >= l.settings.recoveryWindows {
-		l.resize(min(l.settings.max, l.limit+max(1, l.limit/4)), "recovered")
+		l.resize(l.higherLimit(), "recovered")
 	}
 }
 

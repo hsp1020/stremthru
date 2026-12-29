@@ -43,11 +43,22 @@ func WaitForMagnetStatus(ctx *Ctx, m *store.GetMagnetData, status store.MagnetSt
 	// metainfo), not in GetMagnet, so carry the incoming value across refreshes.
 	private := m.Private
 	retry := 0
+	var pikpakDeadline time.Time
 	if m.Status != status && m.Id != "" {
 		defer ctx.PlaybackTiming.Stage("downloaded_status_wait")()
+		if ctx.Store.GetName() == store.StoreNamePikPak && maxRetry > 0 && retryInterval > 0 {
+			// Keep the existing retry window, but observe PikPak readiness more often.
+			waitBudget := time.Duration(maxRetry) * retryInterval
+			retryInterval = min(retryInterval, 500*time.Millisecond)
+			maxRetry = int((waitBudget + retryInterval - 1) / retryInterval)
+			pikpakDeadline = time.Now().Add(waitBudget)
+		}
 	}
 	// queued magnets can have no id yet (e.g. torbox), so there is nothing to poll.
 	for m.Id != "" && m.Status != status && retry < maxRetry {
+		if !pikpakDeadline.IsZero() && !time.Now().Before(pikpakDeadline) {
+			break
+		}
 		gmParams := &store.GetMagnetParams{
 			Id:       m.Id,
 			ClientIP: ctx.ClientIP,
@@ -61,7 +72,18 @@ func WaitForMagnetStatus(ctx *Ctx, m *store.GetMagnetData, status store.MagnetSt
 		m = magnet
 		private = private || m.Private
 		m.Private = private
-		time.Sleep(retryInterval)
+		if !pikpakDeadline.IsZero() {
+			if m.Status == status || m.Id == "" {
+				break
+			}
+			remaining := time.Until(pikpakDeadline)
+			if remaining <= 0 {
+				break
+			}
+			time.Sleep(min(retryInterval, remaining))
+		} else {
+			time.Sleep(retryInterval)
+		}
 		retry++
 	}
 	if m.Status != status {

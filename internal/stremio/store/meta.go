@@ -14,10 +14,10 @@ import (
 	"github.com/MunifTanjim/stremthru/internal/logger"
 	"github.com/MunifTanjim/stremthru/internal/shared"
 	stremio_addon "github.com/MunifTanjim/stremthru/internal/stremio/addon"
+	stremio_shared "github.com/MunifTanjim/stremthru/internal/stremio/shared"
 	stremio_store_usenet "github.com/MunifTanjim/stremthru/internal/stremio/store/usenet"
 	stremio_store_webdl "github.com/MunifTanjim/stremthru/internal/stremio/store/webdl"
 	"github.com/MunifTanjim/stremthru/internal/torrent_info"
-	"github.com/MunifTanjim/stremthru/internal/torrent_stream"
 	"github.com/MunifTanjim/stremthru/internal/util"
 	"github.com/MunifTanjim/stremthru/store"
 	"github.com/MunifTanjim/stremthru/stremio"
@@ -524,6 +524,7 @@ func handleMeta(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sType, sId := "", ""
+	fromFileMapping := false
 
 	start = time.Now()
 	if idr.isUsenet {
@@ -541,24 +542,23 @@ func handleMeta(w http.ResponseWriter, r *http.Request) {
 			meta.Description = getMetaPreviewDescriptionForTorrent(cInfo.Hash, cInfo.Name)
 		}
 
-		if stremIdByHashes, err := torrent_stream.GetStremIdByHashes([]string{cInfo.Hash}); err != nil {
-			log.Error("failed to get strem id by hashes", "error", err)
-		} else {
-			if sid := stremIdByHashes.Get(cInfo.Hash); sid != "" {
-				sid, _, isSeries := strings.Cut(sid, ":")
-				sId = sid
-				if isSeries {
-					sType = "series"
-				} else {
-					sType = "movie"
-				}
+		mappings, err := getStoreTitleMappings([]string{cInfo.Hash})
+		if err != nil {
+			log.Error("failed to get store title mappings", "error", err)
+		}
+		if mapping := mappings[cInfo.Hash]; mapping.ID != "" {
+			sId, sType, fromFileMapping = mapping.ID, mapping.Type, mapping.FromFile
+			if !fromFileMapping {
+				meta.Poster = stremio_shared.GetCinemetaPosterURL(sId)
+				meta.Background = stremio_shared.GetCinemetaBackgroundURL(sId)
+				log.Debug("store title mapping fallback", "imdb", sId, "type", sType)
 			}
 		}
 	}
 	log.Debug("generated meta preview description", "duration", time.Since(start).String())
 
 	metaVideoByKey := map[string]*stremio.MetaVideo{}
-	if sId != "" {
+	if sId != "" && sType != "" {
 		start = time.Now()
 		if r, err := fetchMeta(sType, sId, core.GetRequestIP(r), log); err != nil {
 			log.Error("failed to fetch meta", "error", err)
@@ -566,13 +566,17 @@ func handleMeta(w http.ResponseWriter, r *http.Request) {
 			log.Debug("fetched meta", "duration", time.Since(start).String(), "type", sType, "id", sId)
 			m := r.Meta
 			meta.Description += " " + m.Description
-			meta.Poster = m.Poster
-			meta.Background = m.Background
+			if fromFileMapping || m.Poster != "" {
+				meta.Poster = m.Poster
+			}
+			if fromFileMapping || m.Background != "" {
+				meta.Background = m.Background
+			}
 			meta.Links = m.Links
 			meta.Logo = m.Logo
 			meta.Released = m.Released
 
-			if sType == "series" {
+			if sType == "series" && fromFileMapping {
 				for i := range m.Videos {
 					video := &m.Videos[i]
 					key := video.Season.String() + ":" + video.Episode.String()
@@ -643,7 +647,7 @@ func handleMeta(w http.ResponseWriter, r *http.Request) {
 		}
 		if season != -1 && episode != -1 {
 			key := strconv.Itoa(season) + ":" + strconv.Itoa(episode)
-			if sType == "series" {
+			if sType == "series" && fromFileMapping {
 				if metaVideo, ok := metaVideoByKey[key]; ok {
 					video.Released = metaVideo.Released
 					video.Thumbnail = metaVideo.Thumbnail

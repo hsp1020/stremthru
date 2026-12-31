@@ -106,6 +106,48 @@ func DeleteByHashes(hashes []string) error {
 	return nil
 }
 
+// TitleMapping is a torrent-level IMDb mapping, not a file or episode mapping.
+type TitleMapping struct {
+	TId  string
+	Type string
+}
+
+// GetUniqueTitleMappingsByHashes returns only hashes with one distinct IMDb
+// title. Conflicting mappings are deliberately omitted.
+func GetUniqueTitleMappingsByHashes(hashes []string) (map[string]TitleMapping, error) {
+	mappings := make(map[string]TitleMapping)
+	if len(hashes) == 0 {
+		return mappings, nil
+	}
+
+	in, args := db.InStringValues(hashes)
+	query := fmt.Sprintf(`
+		SELECT mapped.hash, mapped.tid, COALESCE(imt.type, '')
+		FROM (
+			SELECT hash, MIN(tid) AS tid
+			FROM imdb_torrent
+			WHERE hash %s AND tid LIKE 'tt%%'
+			GROUP BY hash
+			HAVING COUNT(DISTINCT tid) = 1
+		) mapped
+		LEFT JOIN imdb_title imt ON imt.tid = mapped.tid`, in)
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		return mappings, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var hash string
+		var mapping TitleMapping
+		if err := rows.Scan(&hash, &mapping.TId, &mapping.Type); err != nil {
+			return mappings, err
+		}
+		mappings[hash] = mapping
+	}
+	return mappings, rows.Err()
+}
+
 // MappingItem represents a torrent-to-IMDB mapping with enriched data
 type MappingItem struct {
 	Hash      string       `json:"hash"`

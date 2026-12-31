@@ -16,7 +16,6 @@ import (
 	stremio_store_usenet "github.com/MunifTanjim/stremthru/internal/stremio/store/usenet"
 	stremio_store_webdl "github.com/MunifTanjim/stremthru/internal/stremio/store/webdl"
 	"github.com/MunifTanjim/stremthru/internal/torrent_info"
-	"github.com/MunifTanjim/stremthru/internal/torrent_stream"
 	"github.com/MunifTanjim/stremthru/internal/util"
 	"github.com/MunifTanjim/stremthru/internal/worker/worker_queue"
 	"github.com/MunifTanjim/stremthru/store"
@@ -512,19 +511,24 @@ func handleCatalog(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	stremIdByHash, err := torrent_stream.GetStremIdByHashes(hashes)
+	titleByHash, err := getStoreTitleMappings(hashes)
 	if err != nil {
-		log.Error("failed to get strem id by hashes", "error", err)
+		log.Error("failed to get store title mappings", "error", err)
 	}
+	fallbackCount := 0
 	for i := range items {
 		item := &items[i]
-		if stremId := stremIdByHash.Get(item.Hash); stremId != "" && item.Hash != "" {
-			stremId, _, _ = strings.Cut(stremId, ":")
-			item.Poster = stremio_shared.GetCinemetaPosterURL(stremId)
-			item.Background = stremio_shared.GetCinemetaBackgroundURL(stremId)
+		if mapping := titleByHash[item.Hash]; mapping.ID != "" {
+			item.Poster = stremio_shared.GetCinemetaPosterURL(mapping.ID)
+			item.Background = stremio_shared.GetCinemetaBackgroundURL(mapping.ID)
+			if !mapping.FromFile {
+				fallbackCount++
+			}
 		}
 		res.Metas = append(res.Metas, item.MetaPreview)
 	}
+
+	log.Debug("store title mappings", "items", len(items), "fallback", fallbackCount)
 
 	SendResponse(w, r, 200, res)
 }

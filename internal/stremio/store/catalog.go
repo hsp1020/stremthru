@@ -519,6 +519,7 @@ func handleCatalog(w http.ResponseWriter, r *http.Request) {
 	for i := range items {
 		item := &items[i]
 		if mapping := titleByHash[item.Hash]; mapping.ID != "" {
+			item.IMDBId = mapping.ID
 			item.Poster = stremio_shared.GetCinemetaPosterURL(mapping.ID)
 			item.Background = stremio_shared.GetCinemetaBackgroundURL(mapping.ID)
 			if !mapping.FromFile {

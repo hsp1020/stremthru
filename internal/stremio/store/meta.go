@@ -548,6 +548,7 @@ func handleMeta(w http.ResponseWriter, r *http.Request) {
 		}
 		if mapping := mappings[cInfo.Hash]; mapping.ID != "" {
 			sId, sType, fromFileMapping = mapping.ID, mapping.Type, mapping.FromFile
+			meta.IMDBId = sId
 			if !fromFileMapping {
 				meta.Poster = stremio_shared.GetCinemetaPosterURL(sId)
 				meta.Background = stremio_shared.GetCinemetaBackgroundURL(sId)

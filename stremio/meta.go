@@ -196,6 +196,7 @@ type MetaPreview struct {
 
 	Genres      []string      `json:"genres,omitempty"` // warning: this will soon be deprecated in favor of `links`
 	IMDBRating  string        `json:"imdbRating,omitempty"`
+	IMDBId      string        `json:"imdb_id,omitempty"`
 	ReleaseInfo string        `json:"releaseInfo,omitempty"`
 	Director    []string      `json:"director,omitempty"` // warning: this will soon be deprecated in favor of `links`
 	Cast        []string      `json:"cast,omitempty"`     // warning: this will soon be deprecated in favor of `links`
